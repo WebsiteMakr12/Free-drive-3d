@@ -153,11 +153,12 @@ button.sw.on { border-color: #fff; outline: 3px solid var(--accent); outline-off
 #pwForm h3 { margin: 0 0 6px; font-size: 26px; }
 #pwForm p { margin: 4px 0 14px; font-size: 15px; opacity: 0.9; }
 #pwForm .actions { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; margin-top: 14px; }
-#pwInput, #giveName {
+#pwInput, #pwInput2, #giveName {
   font: inherit; font-size: 18px; text-align: center; width: 100%; padding: 10px 14px; border-radius: 10px;
   border: 2px solid rgba(255, 255, 255, 0.35); background: rgba(255, 255, 255, 0.12); color: var(--ink); outline: none;
 }
-#pwInput:focus, #giveName:focus { border-color: var(--accent); }
+#pwInput:focus, #pwInput2:focus, #giveName:focus { border-color: var(--accent); }
+#pwInput2 { margin-top: 10px; }
 #pwMsg, #giveMsg { min-height: 1.3em; margin: 10px 0 0; font-size: 14px; color: var(--accent); }
 #pwMsg.err, #giveMsg.err { color: var(--danger); }
 .card.car.secret { border-color: #ffd34d; box-shadow: 0 0 22px rgba(255, 211, 77, 0.35); }
