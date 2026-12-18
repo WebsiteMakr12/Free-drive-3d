@@ -1,20 +1,18 @@
-/* Open Road online: names, shared free roam, map markers, admin and the secret car.
+/* Open Road online: accounts (name + password), shared free roam, map markers, admin and the secret car.
    Uses Supabase over plain web requests (no extra libraries). */
 (() => {
 'use strict';
 const URL_BASE = 'https://etresgxxkcdjncuyeyza.supabase.co';
 const KEY = 'sb_publishable_VpE_TZBd4_6FWzZJjwIHCA_YlrNXaxc';
-const ADMIN_NAME = 'ollie123'; // typing this name asks for the admin password
 const SYNC_MS = 500;      // how often your position is sent and everyone else's is fetched
-const LOBBY_MS = 4000;    // keep-alive while you choose your car
 const TAG_DIST = 500;     // name tags show on cars closer than this (metres)
-const LOBBY_Y = -99999;   // marks "chosen a name, not in the world yet"
 const NAME_RE = /^[A-Za-z0-9]{3,12}$/;
 const $ = id => document.getElementById(id);
 
 let A = null, session = null, sessionP = null;
-let want = null, me = null, lostName = '';
-let inWorld = false, busy = false, fails = 0, syncT = 0, lobbyT = 0, toastT = 0;
+let want = null, me = null;   // want = the signed-in account name that wants to join the world
+let inWorld = false, busy = false, fails = 0, syncT = 0, toastT = 0;
+let account = null;       // who is signed in on this device: { name, admin, super, infinite, money, miles, top_speed, col } or null
 let perks = { admin: false, super: false }, perksCb = null;
 let adminOn = false;      // true while the admin panel is available (free roam online, or the motorway)
 const remotes = {};       // lower-case name -> other player
@@ -83,7 +81,12 @@ function setPerks(p, announce) {
   updateAdminUI();
   if (perksCb) perksCb(perks);
 }
-const refreshPerks = () => rpc('my_perks').then(p => setPerks(p || {}, false));
+// asks the server who is signed in on this device, and updates the perks (admin, super car) to match
+const refreshAccount = () => rpc('account_me').then(a => {
+  account = a && a.name ? a : null;
+  setPerks(account ? { admin: !!account.admin, super: !!account.super } : {}, false);
+  return account;
+});
 
 // ---------- what we send about you ----------
 const fin = (v, m, d) => { v = +v; return isFinite(v) ? Math.max(-m, Math.min(m, Math.round(v * d) / d)) : 0; };
@@ -95,67 +98,93 @@ function myState() {
     p_vx: fin(c.vx, 900, 10), p_vz: fin(c.vz, 900, 10)
   };
 }
-const LOBBY_STATE = { p_x: 0, p_y: LOBBY_Y, p_z: 0, p_yaw: 0, p_vx: 0, p_vz: 0 };
 const claimRaw = (name, car, col, st) => rpc('claim_name', { p_name: name, p_car: car, p_col: col, p_x: st.p_x, p_y: st.p_y, p_z: st.p_z, p_yaw: st.p_yaw });
-const claimMsg = r => r === 'taken' ? 'That name is taken. Try another one.'
-  : r === 'reserved' ? 'That name is reserved. Try another one.'
+const claimMsg = r => r === 'online' ? 'This account is already online on another device.'
   : r === 'full' ? 'The server is full (20 players). Try again later.'
-  : r === 'bad' ? 'Names need 3 to 12 letters or numbers.'
+  : r === 'auth' ? 'You are signed out. Go Back and sign in again.'
   : 'Sign-in problem. Reload the page and try again.';
 
-// ---------- the admin password pop-up ----------
-function askPassword() {
+// ---------- the password pop-up (creating a password, or typing your password) ----------
+// opts: { title, text, confirm, submit(pw) }. submit() answers null when the password was accepted, or a message to show.
+function askPassword(o) {
   return new Promise((resolve, reject) => {
-    const box = $('pw'), form = $('pwForm'), input = $('pwInput'), cancel = $('pwCancel'), msg = $('pwMsg');
-    if (!box || !form || !input || !cancel) { reject(userError('The password window is missing from index.html.')); return; }
-    msg.textContent = ''; msg.className = ''; input.value = '';
+    const box = $('pw'), form = $('pwForm'), input = $('pwInput'), input2 = $('pwInput2'), cancel = $('pwCancel'), go = $('pwGo'), msg = $('pwMsg');
+    if (!box || !form || !input || !input2 || !cancel || !go) { reject(userError('The password window is missing from index.html.')); return; }
+    $('pwTitle').textContent = o.title; $('pwNote').textContent = o.text;
+    input.autocomplete = o.confirm ? 'new-password' : 'current-password';
+    input2.classList.toggle('hidden', !o.confirm);
+    msg.textContent = ''; msg.className = ''; input.value = ''; input2.value = ''; go.disabled = false;
     box.classList.remove('hidden'); setTimeout(() => input.focus(), 50);
-    const done = (fn, v) => {
-      box.classList.add('hidden'); input.value = '';
-      form.removeEventListener('submit', onSubmit); cancel.removeEventListener('click', onCancel); fn(v);
-    };
+    let working = false;
+    const say = (t, err) => { msg.textContent = t; msg.className = err ? 'err' : ''; };
+    const close = () => { box.classList.add('hidden'); input.value = ''; input2.value = ''; form.removeEventListener('submit', onSubmit); cancel.removeEventListener('click', onCancel); };
     const onSubmit = e => {
-      e.preventDefault();
-      if (!input.value) { msg.textContent = 'Type the password.'; msg.className = 'err'; return; }
-      done(resolve, input.value);
+      e.preventDefault(); if (working) return;
+      const pw = input.value;
+      if (!pw) { say('Type the password.', true); return; }
+      if (o.confirm && pw !== input2.value) { say('The two passwords do not match.', true); return; }
+      working = true; go.disabled = true; say('Checking…', false);
+      Promise.resolve().then(() => o.submit(pw)).then(err => {
+        working = false; go.disabled = false;
+        if (err) { say(err, true); input.value = ''; input2.value = ''; input.focus(); return; }
+        close(); resolve();
+      }).catch(e2 => { working = false; go.disabled = false; say('Could not reach the server: ' + e2.message, true); });
     };
-    const onCancel = () => done(reject, userError('Password cancelled. Pick another name.'));
+    const onCancel = () => { close(); reject(userError('Cancelled. Type a name to try again.')); };
     form.addEventListener('submit', onSubmit); cancel.addEventListener('click', onCancel);
   });
 }
-function adminLogin() {
-  return askPassword().then(pw => rpc('admin_login', { p_password: pw })).then(r => {
-    if (r === 'ok') return;
-    throw userError(r === 'wrong' ? 'Wrong password.' : r === 'locked' ? 'Too many wrong tries. Wait 10 minutes.' : 'Could not check the password. Reload the page and try again.');
+function createAccount(name) {
+  return askPassword({
+    title: 'Create your password',
+    text: 'Nobody has the name ' + name + ' yet. Choose a password (6 to 64 characters). You will need it to play as ' + name + ' on another device. There is no password reset, so remember it.',
+    confirm: true,
+    submit: pw => rpc('register_account', { p_name: name, p_password: pw }).then(r =>
+      r === 'ok' ? null
+      : r === 'weak' ? 'Passwords need 6 to 64 characters.'
+      : r === 'taken' ? 'Someone just took that name. Cancel and pick another one.'
+      : r === 'slow' ? 'You made several accounts just now. Wait a few minutes.'
+      : r === 'reserved' ? 'That name is reserved. Cancel and pick another one.'
+      : r === 'bad' ? 'Names need 3 to 12 letters or numbers.'
+      : 'Sign-in problem. Reload the page and try again.')
   });
+}
+function loginAccount(name) {
+  return askPassword({
+    title: 'Enter your password',
+    text: name + ' already has an account. Type its password to play as ' + name + '.',
+    confirm: false,
+    submit: pw => rpc('login_account', { p_name: name, p_password: pw }).then(r =>
+      r === 'ok' ? null
+      : r === 'wrong' ? 'Wrong password.'
+      : r === 'locked' ? 'Too many wrong tries for this name. Wait 10 minutes.'
+      : 'Sign-in problem. Reload the page and try again.')
+  });
+}
+// the name screen: already signed in as this name = straight through; new name = create a password; used name = type its password
+function signIn(name) {
+  return ensureSession().then(() => rpc('account_me')).then(cur => {
+    if (cur && cur.name && cur.name.toLowerCase() === name.toLowerCase()) return null;
+    return rpc('name_status', { p_name: name }).then(st => {
+      if (st === 'free') return createAccount(name);
+      if (st === 'taken') return loginAccount(name);
+      throw userError(st === 'reserved' ? 'That name is reserved. Try another one.' : st === 'bad' ? 'Names need 3 to 12 letters or numbers.' : 'Sign-in problem. Reload the page and try again.');
+    });
+  }).then(() => refreshAccount()).then(a => {
+    if (!a) throw userError('Sign-in failed. Try again.');
+    want = a.name;
+  });
+}
+function logout() { // "Switch account": signs this device out of the account
+  leave();
+  return rpc('logout_account').catch(() => {}).then(() => { account = null; setPerks({}, false); });
 }
 
-// ---------- joining and leaving ----------
-function stopTimers() { clearInterval(syncT); clearInterval(lobbyT); syncT = lobbyT = 0; }
-function claim(name) { // the name screen: reserve the name straight away
-  const pre = name.toLowerCase() === ADMIN_NAME ? adminLogin() : Promise.resolve();
-  return pre.then(() => claimRaw(name, 0, 0, LOBBY_STATE)).then(r => {
-    if (r !== 'ok') throw userError(claimMsg(r));
-    want = name; lostName = '';
-    stopTimers(); lobbyT = setInterval(lobbyBeat, LOBBY_MS);
-  });
-}
-function lobbyBeat() { // keeps your name reserved while you choose a car
-  if (!want || inWorld) return;
-  const name = want;
-  rpc('sync', LOBBY_STATE).then(res => {
-    if (res && res.super && !perks.super) setPerks({ admin: perks.admin, super: true }, true);
-    if (res && res.me === false && want === name) {
-      claimRaw(name, 0, 0, LOBBY_STATE).then(r => { if (r !== 'ok' && want === name) { lostName = name; want = null; } });
-    }
-  }).catch(() => {});
-}
+// ---------- joining and leaving the shared world ----------
+function stopTimers() { clearInterval(syncT); syncT = 0; }
 function enter(car, col) { // called when free roam starts
   stopTimers(); updateAdminUI(); // hides a leftover motorway admin panel until you are really online
-  if (!want) {
-    if (lostName) toast('Your name "' + lostName + '" was taken while you were choosing. You are playing offline. Press Back to pick a new name.');
-    return;
-  }
+  if (!want) return;      // playing offline
   const name = want;
   claimRaw(name, car, col, myState()).then(r => {
     if (want !== name) return;
@@ -164,10 +193,10 @@ function enter(car, col) { // called when free roam starts
     syncT = setInterval(syncOnce, SYNC_MS);
   }).catch(e => { want = null; toast('Could not join the online players (' + e.message + '). Playing offline.'); });
 }
-function leave() {
+function leave() { // leaves the world (you stay signed in to your account)
   const had = want || inWorld;
   stopTimers(); clearRemotes(); hideChip();
-  want = null; me = null; inWorld = false; lostName = ''; updateAdminUI();
+  want = null; me = null; inWorld = false; updateAdminUI();
   if (had && session) {
     try {
       fetch(URL_BASE + '/rest/v1/rpc/leave', { method: 'POST', keepalive: true,
@@ -192,7 +221,7 @@ function syncOnce() {
 function reclaim() { // your row expired (for example the tab was asleep): take it back
   if (!want || !me) return;
   claimRaw(want, me.car, me.col, myState()).then(r => {
-    if (r !== 'ok') { toast('You were disconnected and your name was taken. Press Back to choose a new name.'); leave(); }
+    if (r !== 'ok') { toast('You were disconnected and could not rejoin (is this account online on another device?). Press Back and try again.'); leave(); }
   }).catch(() => {});
 }
 function applyPlayers(list) {
@@ -287,7 +316,7 @@ function giveCar(name) {
   msg.textContent = 'Sending…'; msg.className = '';
   rpc('give_supercar', { p_name: name }).then(r => {
     if (r === 'ok') { msg.textContent = 'Done: ' + name + ' now has the super car.'; msg.className = ''; $('giveName').value = ''; }
-    else if (r === 'notfound') { msg.textContent = 'Nobody online has that name.'; msg.className = 'err'; }
+    else if (r === 'notfound') { msg.textContent = 'No account has that name.'; msg.className = 'err'; }
     else { msg.textContent = 'Only the admin can do that.'; msg.className = 'err'; }
   }).catch(e => { msg.textContent = 'Failed: ' + e.message; msg.className = 'err'; });
 }
@@ -352,13 +381,20 @@ function toast(t) {
 
 // ---------- the name screen ----------
 function setMsg(t, err) { const m = $('nameMsg'); if (m) { m.textContent = t; m.className = err ? 'err' : ''; } }
-function openNameScreen() { setMsg('', false); const i = $('nameInput'); if (i) setTimeout(() => i.focus(), 60); }
+function showSwitch() { const b = $('nameSwitch'); if (b) b.classList.toggle('hidden', !account); }
+function openNameScreen() {
+  setMsg('', false); const i = $('nameInput'); if (i) setTimeout(() => i.focus(), 60);
+  ensureSession().then(() => refreshAccount()).then(a => { // already signed in on this device? then no password is needed
+    showSwitch();
+    if (a && i) { i.value = a.name; setMsg('Signed in as ' + a.name + '. Press Continue, or Switch account.', false); }
+  }).catch(() => {});
+}
 function submitName() {
   const input = $('nameInput'), go = $('nameGo'), name = input.value.trim();
   if (!NAME_RE.test(name)) { setMsg('Names need 3 to 12 letters or numbers.', true); return; }
   go.disabled = true; setMsg('Checking name…', false);
-  claim(name).then(() => refreshPerks().catch(() => {})).then(() => {
-    go.disabled = false; setMsg('', false);
+  signIn(name).then(() => {
+    go.disabled = false; setMsg('', false); showSwitch();
     try { localStorage.setItem('oro_name', name); } catch (e) {}
     A.toPick();
   }).catch(e => {
@@ -377,6 +413,8 @@ function initUI() {
   form.addEventListener('submit', e => { e.preventDefault(); submitName(); });
   $('nameSkip').addEventListener('click', () => { leave(); if (A) A.toPick(); });
   $('nameBack').addEventListener('click', () => { if (A) A.toModes(); });
+  const sw = $('nameSwitch');
+  if (sw) sw.addEventListener('click', () => { logout().then(() => { showSwitch(); input.value = ''; setMsg('Signed out. Type a name to sign in.', false); input.focus(); }); });
 }
 
 window.ORO = {
