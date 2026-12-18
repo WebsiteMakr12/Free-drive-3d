@@ -72,12 +72,14 @@
   <section class="screen hidden" id="name">
     <h2>Choose your name</h2>
     <p id="nameNote">Letters and numbers only, 3 to 12 characters. Everyone online will see it.</p>
+    <p class="keys" id="nameHint">New name? You will make a password for it. Used before? Type its password.</p>
     <form id="nameForm" autocomplete="off">
       <input id="nameInput" type="text" maxlength="12" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Your name" aria-label="Your name">
       <button type="submit" id="nameGo">Continue</button>
     </form>
     <p id="nameMsg" role="status" aria-live="polite"></p>
     <div class="actions">
+      <button type="button" class="ghost hidden" id="nameSwitch">Switch account</button>
       <button type="button" class="ghost" id="nameSkip">Play offline</button>
       <button type="button" class="ghost" id="nameBack">Back</button>
     </div>
@@ -105,11 +107,12 @@
 
   <div id="pw" class="hidden" role="dialog" aria-modal="true" aria-labelledby="pwTitle">
     <form id="pwForm" autocomplete="off">
-      <h3 id="pwTitle">Admin password</h3>
-      <p>This name is reserved. Type the password to use it.</p>
+      <h3 id="pwTitle">Password</h3>
+      <p id="pwNote"></p>
       <input id="pwInput" type="password" maxlength="64" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="Password">
+      <input id="pwInput2" class="hidden" type="password" maxlength="64" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Type it again" aria-label="Type the password again">
       <div class="actions">
-        <button type="submit">Continue</button>
+        <button type="submit" id="pwGo">Continue</button>
         <button type="button" class="ghost" id="pwCancel">Cancel</button>
       </div>
       <div id="pwMsg" role="status"></div>
