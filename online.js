@@ -12,6 +12,7 @@ const $ = id => document.getElementById(id);
 let A = null, session = null, sessionP = null;
 let want = null, me = null;   // want = the signed-in account name that wants to join the world
 let inWorld = false, busy = false, fails = 0, syncT = 0, toastT = 0;
+let pingMs = 0; const pings = []; // round-trip time of the last sync requests, shown next to the player count
 let account = null;       // who is signed in on this device: { name, admin, super, infinite, money, miles, top_speed, col } or null
 let perks = { admin: false, super: false }, perksCb = null;
 let adminOn = false;      // true while the admin panel is available (free roam online, or the motorway)
@@ -209,9 +210,10 @@ addEventListener('pagehide', () => { if (want || inWorld) leave(); });
 // ---------- the live loop: send yourself, get everyone else ----------
 function syncOnce() {
   if (!inWorld || busy) return;
-  busy = true;
+  busy = true; const t0 = performance.now();
   rpc('sync', myState()).then(res => {
     busy = false; fails = 0;
+    pings.push(performance.now() - t0); if (pings.length > 10) pings.shift(); pingMs = pings.reduce((a, b) => a + b, 0) / pings.length;
     if (!inWorld) return;
     if (res && res.super && !perks.super) setPerks({ admin: perks.admin, super: true }, true);
     if (res && res.me === false) { reclaim(); return; }
@@ -372,7 +374,7 @@ function showChip() { let c = $('online'); if (!c) { c = document.createElement(
 function hideChip() { const c = $('online'); if (c) c.style.display = 'none'; }
 function updateChip() {
   const c = $('online'); if (!c || !inWorld) return;
-  c.textContent = fails >= 3 ? 'Online: reconnecting…' : 'Online: ' + (Object.keys(remotes).length + 1) + ' · you are ' + (me ? me.name : '');
+  c.textContent = fails >= 3 ? 'Online: reconnecting…' : 'Online: ' + (Object.keys(remotes).length + 1) + ' · you are ' + (me ? me.name : '') + (pingMs > 0 ? ' · ' + Math.round(pingMs) + ' ms' : '');
 }
 function toast(t) {
   let e = $('toast'); if (!e) { e = document.createElement('div'); e.id = 'toast'; $('hud').appendChild(e); }
