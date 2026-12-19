@@ -26,6 +26,12 @@ let TH = null, bS = 0, bL = 0; // bS / bL: snow and lake weights from the most r
 let curS = 0, curL = 0;        // snow and lake weights where the car is right now
 let trafficOn = true, mwTop = 0, admLast = 0; // motorway: traffic switch and top speed; admin acceleration shown on the HUD
 const keys = {};
+
+// ---------- settings (saved in this browser) and the online / offline choice ----------
+const SET = { master: 0.8, engine: 0.8, fx: 0.8 };
+try { const o = JSON.parse(localStorage.getItem('fd3d_settings') || 'null'); if (o) for (const k in SET) if (typeof o[k] === 'number') SET[k] = clamp(o[k], 0, 1); } catch (e) {}
+const saveSettings = () => { try { localStorage.setItem('fd3d_settings', JSON.stringify(SET)); } catch (e) {} };
+let netMode = 'online'; // chosen on the start screen: 'online' (other players, saved account) or 'offline' (just you)
 const inp = { gas: false, brake: false, hb: false, steer: 0, endBrake: false, adm: 0 }; // this frame's driving input
 
 // ---------- world shape (depends on the mode) ----------
@@ -91,9 +97,8 @@ const skyGeo = new THREE.SphereGeometry(1900, 32, 20);
 skyGeo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(skyGeo.attributes.position.count * 3), 3));
 const sky = new THREE.Mesh(skyGeo, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.BackSide, fog: false }));
 scene.add(sky);
-function bakeSky(t) {
-  const p = skyGeo.attributes.position, a = skyGeo.attributes.color.array;
-  const top = new THREE.Color(t.top), mid = new THREE.Color(t.mid), hor = new THREE.Color(t.hor), c = new THREE.Color();
+function bakeSky(top, mid, hor) { // paints the sky dome from three colours: horizon, middle and top
+  const p = skyGeo.attributes.position, a = skyGeo.attributes.color.array, c = new THREE.Color();
   for (let i = 0; i < p.count; i++) {
     const k = clamp(p.getY(i) / 1500, 0, 1);
     if (k < 0.3) c.copy(hor).lerp(mid, k / 0.3); else c.copy(mid).lerp(top, (k - 0.3) / 0.7);
@@ -173,21 +178,90 @@ sunLight.shadow.camera.updateProjectionMatrix();
 sunLight.shadow.bias = -0.0004; sunLight.shadow.normalBias = 0.5;
 scene.add(sunLight, sunLight.target);
 const sunDir = new THREE.Vector3(), sunPos = new THREE.Vector3();
-function applyTheme(t) {
-  TH = t; sunDir.set(t.sd[0], t.sd[1], t.sd[2]).normalize(); bakeSky(t); horizon.setHex(t.hor);
-  hemi.color.setHex(t.hemS); hemi.groundColor.setHex(t.hemG); hemi.intensity = t.hemI;
-  sunLight.color.setHex(t.sun); sunLight.intensity = t.sunI;
+const moonLight = new THREE.DirectionalLight(0x8fa8ff, 0); scene.add(moonLight, moonLight.target);
+
+// stars (they turn across the sky as the night goes on) and the moon
+const stars = (() => {
+  const n = 900, pos = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) {
+    const u = hs(i, 5) * 2 - 1, a = hs(i, 9) * 6.2832, r = Math.sqrt(1 - u * u);
+    pos[i * 3] = Math.cos(a) * r * 1750; pos[i * 3 + 1] = u * 1750; pos[i * 3 + 2] = Math.sin(a) * r * 1750;
+  }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  const p = new THREE.Points(g, new THREE.PointsMaterial({ color: 0xffffff, size: 2.4, sizeAttenuation: false, transparent: true, opacity: 0, depthWrite: false, fog: false }));
+  p.frustumCulled = false; p.visible = false; scene.add(p); return p;
+})();
+const moon = (() => {
+  const c = document.createElement('canvas'); c.width = c.height = 128; const g = c.getContext('2d');
+  const gr = g.createRadialGradient(64, 64, 40, 64, 64, 62); gr.addColorStop(0, 'rgba(235,240,255,1)'); gr.addColorStop(0.92, 'rgba(225,232,250,1)'); gr.addColorStop(1, 'rgba(225,232,250,0)');
+  g.fillStyle = gr; g.beginPath(); g.arc(64, 64, 62, 0, 6.2832); g.fill();
+  g.fillStyle = 'rgba(150,160,185,0.35)'; [[46, 48, 10], [78, 70, 13], [60, 88, 7], [86, 40, 6], [40, 78, 8]].forEach(([x, y, r]) => { g.beginPath(); g.arc(x, y, r, 0, 6.2832); g.fill(); });
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(c), transparent: true, depthWrite: false, fog: false, opacity: 0 }));
+  s.scale.set(150, 150, 1); s.renderOrder = 2; s.visible = false; scene.add(s); return s;
+})();
+
+// ---------- time of day: 1 real second = 1 in-game minute, so a whole day lasts 24 real minutes ----------
+// The time comes from the UTC clock, so every player (online or offline) sees the same time of day.
+const DAY_S = 1440;
+const gameMinutes = () => ((Date.now() / 1000) % DAY_S + DAY_S) % DAY_S;
+const fmtClock = m => { const h = Math.floor(m / 60) % 24, mm = Math.floor(m % 60); return (h < 10 ? '0' : '') + h + ':' + (mm < 10 ? '0' : '') + mm; };
+const NIGHT = { top: new THREE.Color(0x050a1c), mid: new THREE.Color(0x0c1736), hor: new THREE.Color(0x1b2745), hemS: new THREE.Color(0x1b2b57), hemG: new THREE.Color(0x0e121c), cloud: new THREE.Color(0x2b3452) };
+const TWI = { top: new THREE.Color(0x2c3f7c), mid: new THREE.Color(0xc9705a), hor: new THREE.Color(0xffa96b) };
+const SUNLOW = new THREE.Color(0xff8f40);
+const cT = new THREE.Color(), cTop = new THREE.Color(), cMid = new THREE.Color(), cHor = new THREE.Color(), cTmp = new THREE.Color();
+let BASE = null, dayMode = true, curMin = 720, night = 0, lightsWant = false, lightG = 0, lastBake = -1e9;
+// colour for a time of day: blend night -> day by "day", then push towards the sunrise/sunset colour by "tw"
+const mixDay = (out, dayHex, nightC, day, twiC, tw) => { cT.setHex(dayHex); out.copy(nightC).lerp(cT, day); if (twiC && tw > 0.002) out.lerp(twiC, tw * 0.75); return out; };
+
+function applyTheme(t) { // t is the mode's own look; free roam and motorway then follow the clock, race and heist keep their fixed look
+  TH = BASE = t; dayMode = MODE === 'free' || MODE === 'motorway';
   const S = t.sunS || 1;
   sunCore.scale.set(366 * S, 366 * S, 1); sunCorona.scale.set(1500 * S, 1500 * S, 1); sunHalo.scale.set(4200 * S, 4200 * S, 1);
-  sunCore.material.color.setHex(t.disc); sunCorona.material.color.setHex(t.sun); sunHalo.material.color.setHex(t.sun);
-  cloudMats.forEach(m => m.color.setHex(t.cloud));
-  const hor = new THREE.Color(t.hor), mid = new THREE.Color(t.mid), top = new THREE.Color(), c = new THREE.Color();
-  ridges.forEach(r => { // bottom edge = horizon colour (so it melts into the haze), top edge = a bluer, darker ridge
-    top.copy(hor).lerp(mid, 0.55).multiplyScalar(r.userData.shade);
-    const pos = r.geometry.attributes.position, arr = r.geometry.attributes.color.array;
-    for (let i = 0; i < pos.count; i++) { c.copy(pos.getY(i) > -100 ? top : hor); arr[i * 3] = c.r; arr[i * 3 + 1] = c.g; arr[i * 3 + 2] = c.b; }
-    r.geometry.attributes.color.needsUpdate = true;
-  });
+  updateTime(0, true);
+}
+function updateTime(dt, force) {
+  const t = BASE; if (!t) return;
+  if (dayMode) curMin = gameMinutes();
+  let e, day, tw;
+  if (dayMode) {
+    // the sun rises in the east at 06:00, is highest at 13:00 and sets in the west at 20:00, exactly when the car lights switch on;
+    // the night then lasts from 20:00 to 06:00
+    const mm = curMin >= 360 ? curMin : curMin + DAY_S;
+    const phi = mm <= 1200 ? Math.PI * (mm - 360) / 840 : Math.PI + Math.PI * (mm - 1200) / 600;
+    sunDir.set(Math.cos(phi), Math.sin(phi) * 0.95, 0.35).normalize();
+    e = sunDir.y; const el = e + 0.1; // light lingers a little after the sun has dipped below the horizon (twilight)
+    day = sm(-0.06, 0.28, el); tw = Math.exp(-Math.pow((el - 0.08) / 0.2, 2));
+    stars.rotation.z = phi;
+  } else { sunDir.set(t.sd[0], t.sd[1], t.sd[2]).normalize(); e = sunDir.y; day = 1; tw = 0; }
+  night = 1 - day;
+  if (force || Math.abs(curMin - lastBake) > 0.35) { // repaint the sky a couple of times a second, not every frame
+    lastBake = curMin;
+    if (dayMode) { mixDay(cTop, t.top, NIGHT.top, day, TWI.top, tw); mixDay(cMid, t.mid, NIGHT.mid, day, TWI.mid, tw); mixDay(cHor, t.hor, NIGHT.hor, day, TWI.hor, tw); }
+    else { cTop.setHex(t.top); cMid.setHex(t.mid); cHor.setHex(t.hor); }
+    bakeSky(cTop, cMid, cHor); horizon.copy(cHor);
+    ridges.forEach(r => { // bottom edge = horizon colour (so it melts into the haze), top edge = a bluer, darker ridge
+      cTmp.copy(cHor).lerp(cMid, 0.55).multiplyScalar(r.userData.shade);
+      const pos = r.geometry.attributes.position, arr = r.geometry.attributes.color.array;
+      for (let i = 0; i < pos.count; i++) { const c = pos.getY(i) > -100 ? cTmp : cHor; arr[i * 3] = c.r; arr[i * 3 + 1] = c.g; arr[i * 3 + 2] = c.b; }
+      r.geometry.attributes.color.needsUpdate = true;
+    });
+    cloudMats.forEach(m => { if (dayMode) mixDay(m.color, t.cloud, NIGHT.cloud, day, TWI.hor, tw * 0.8); else m.color.setHex(t.cloud); });
+    if (dayMode) { mixDay(hemi.color, t.hemS, NIGHT.hemS, day); mixDay(hemi.groundColor, t.hemG, NIGHT.hemG, day); }
+    else { hemi.color.setHex(t.hemS); hemi.groundColor.setHex(t.hemG); }
+  }
+  // lights, sun disc, stars and moon (cheap, so done every frame)
+  sunLight.intensity = t.sunI * (dayMode ? sm(-0.08, 0.25, e) : 1);
+  cTmp.setHex(t.sun); if (dayMode) cTmp.lerp(SUNLOW, 1 - sm(0.04, 0.45, e)); sunLight.color.copy(cTmp);
+  moonLight.intensity = dayMode ? 0.24 * sm(0.4, 1, night) : 0;
+  hemi.intensity = t.hemI * (dayMode ? 0.2 + 0.8 * day : 1);
+  const vis = dayMode ? sm(-0.1, 0.03, e) : 1, low = dayMode ? 0.7 * (1 - sm(0.04, 0.45, e)) : 0;
+  sunCore.material.color.setHex(t.disc).lerp(SUNLOW, low); sunCorona.material.color.copy(cTmp); sunHalo.material.color.copy(cTmp);
+  sunCore.material.opacity = vis; sunCorona.material.opacity = 0.8 * vis; sunHalo.material.opacity = 0.55 * vis;
+  stars.material.opacity = sm(0.6, 1, night); stars.visible = night > 0.6;
+  moon.material.opacity = dayMode ? sm(0.5, 0.95, night) * 0.95 : 0; moon.visible = moon.material.opacity > 0.01;
+  // the car's lights come on automatically from 20:00 to 06:00 and fade in and out
+  lightsWant = dayMode && (curMin >= 1200 || curMin < 360);
+  if (force) lightG = lightsWant ? 1 : 0; else lightG += ((lightsWant ? 1 : 0) - lightG) * Math.min(1, dt * 2.5);
 }
 
 // ---------- terrain (re-centred on the car, snapped to a grid) ----------
@@ -574,6 +648,74 @@ const barB = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.12, 0.3), new THREE.Mes
 barR.position.set(0.3, 0, -0.2); barB.position.set(-0.3, 0, -0.2); bar.add(barR, barB); bar.visible = false; body.add(bar);
 scene.add(car3d);
 
+// headlights: two spotlights and glowing lamps that switch on automatically from 20:00 to 06:00
+const headLights = [-1, 1].map(s => { const l = new THREE.SpotLight(0xfff0cf, 0, 150, 0.55, 0.6, 1.3); l.position.set(s * 0.7, 0.8, 2.2); l.target.position.set(s * 0.7, -0.2, 40); car3d.add(l, l.target); return l; });
+const lampGlowTex = sunTex('halo');
+const lamps = [-1, 1].map(s => { const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: lampGlowTex, color: 0xfff0cf, blending: THREE.AdditiveBlending, transparent: true, depthWrite: false, opacity: 0 })); sp.scale.set(1.8, 1.8, 1); sp.position.set(s * 0.7, 0.8, 2.3); body.add(sp); return sp; });
+function localBox(root) { // the car's size in its own coordinates, found from its parts
+  const box = new THREE.Box3(), tmp = new THREE.Box3();
+  const walk = (o, pm) => {
+    o.updateMatrix(); const m = new THREE.Matrix4().multiplyMatrices(pm, o.matrix);
+    if (o.geometry) { if (!o.geometry.boundingBox) o.geometry.computeBoundingBox(); tmp.copy(o.geometry.boundingBox).applyMatrix4(m); box.union(tmp); }
+    o.children.forEach(c => walk(c, m));
+  };
+  root.children.forEach(c => walk(c, new THREE.Matrix4()));
+  return box;
+}
+function positionLamps() { // puts the headlights on the front of whichever car is being driven
+  const b = localBox(model.group), h = b.max.y - b.min.y, w = (b.max.x - b.min.x) / 2, y = b.min.y + h * 0.3, x = w * 0.58, z = b.max.z;
+  headLights.forEach((l, i) => { const s = i ? 1 : -1; l.position.set(s * x, y, z - 0.2); l.target.position.set(s * x * 0.6, y - 1.2, z + 45); });
+  lamps.forEach((sp, i) => { sp.position.set((i ? 1 : -1) * x, y, z + 0.05); });
+}
+
+// ---------- cockpit: steering wheel and instrument panel, shown in the first-person view (press C) ----------
+const cockpit = new THREE.Group(); cockpit.visible = false; body.add(cockpit);
+const wheelHolder = new THREE.Group(), wheelPivot = new THREE.Group(); wheelHolder.add(wheelPivot); cockpit.add(wheelHolder);
+{
+  const dark = new THREE.MeshPhongMaterial({ color: 0x151515, shininess: 40 }), trim = new THREE.MeshPhongMaterial({ color: 0x9a9a9a, shininess: 80 });
+  wheelPivot.add(new THREE.Mesh(new THREE.TorusGeometry(0.19, 0.022, 8, 28), dark));
+  [0, Math.PI, -Math.PI / 2].forEach(a => { const sp = new THREE.Mesh(new THREE.BoxGeometry(0.19, 0.03, 0.02), dark); sp.position.set(Math.cos(a) * 0.095, Math.sin(a) * 0.095, 0); sp.rotation.z = a; wheelPivot.add(sp); });
+  const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 0.04, 14), trim); hub.rotation.x = Math.PI / 2; wheelPivot.add(hub);
+}
+const clusterCv = document.createElement('canvas'); clusterCv.width = 512; clusterCv.height = 256;
+const clusterCtx = clusterCv.getContext('2d'), clusterTex = new THREE.CanvasTexture(clusterCv);
+const cluster = new THREE.Mesh(new THREE.PlaneGeometry(0.62, 0.31), new THREE.MeshBasicMaterial({ map: clusterTex })); cockpit.add(cluster);
+const dashBox = new THREE.Mesh(new THREE.BoxGeometry(1.7, 0.16, 0.6), new THREE.MeshPhongMaterial({ color: 0x101114, shininess: 20 })); cockpit.add(dashBox);
+function layoutCockpit() { // sits the wheel and dashboard just in front of the driver's eyes, whichever car it is
+  const hy = hood[0], hz = hood[1];
+  wheelHolder.position.set(0, hy - 0.30, hz + 0.62); wheelHolder.rotation.x = 0.38;
+  cluster.position.set(0, hy - 0.22, hz + 0.95); cluster.rotation.set(0.45, Math.PI, 0);
+  dashBox.position.set(0, hy - 0.44, hz + 1.0);
+}
+let wheelAng = 0, clusterT = 0, cockpitG = 0;
+function drawCluster(mph, frac) { // the speedometer, revs, gear and warning lights, drawn onto the dashboard screen
+  const g = clusterCtx, cx = 170, cy = 140, R = 100, a0 = Math.PI * 0.75, a1 = Math.PI * 2.25;
+  g.fillStyle = '#07090c'; g.fillRect(0, 0, 512, 256);
+  g.lineCap = 'round'; g.lineWidth = 12; g.strokeStyle = '#1c2630'; g.beginPath(); g.arc(cx, cy, R, a0, a1); g.stroke();
+  g.strokeStyle = frac > 0.9 ? '#ff6a57' : '#ffd34d'; g.beginPath(); g.arc(cx, cy, R, a0, a0 + (a1 - a0) * frac); g.stroke();
+  g.strokeStyle = '#7d8a96'; g.lineWidth = 3;
+  for (let i = 0; i <= 10; i++) { const a = a0 + (a1 - a0) * i / 10; g.beginPath(); g.moveTo(cx + Math.cos(a) * (R - 24), cy + Math.sin(a) * (R - 24)); g.lineTo(cx + Math.cos(a) * (R - 12), cy + Math.sin(a) * (R - 12)); g.stroke(); }
+  const an = a0 + (a1 - a0) * frac; g.strokeStyle = '#ff4d3d'; g.lineWidth = 5; g.beginPath(); g.moveTo(cx, cy); g.lineTo(cx + Math.cos(an) * (R - 20), cy + Math.sin(an) * (R - 20)); g.stroke();
+  g.fillStyle = '#e8edf2'; g.beginPath(); g.arc(cx, cy, 8, 0, 6.2832); g.fill();
+  g.textAlign = 'center'; g.fillStyle = '#f4f7ef'; g.font = 'bold 52px sans-serif'; g.fillText(String(mph), cx, cy + 66);
+  g.fillStyle = '#9aa4ad'; g.font = '18px sans-serif'; g.fillText('MPH', cx, cy + 90);
+  // revs: a row of bars that turns red near the limit
+  for (let i = 0; i < 14; i++) { g.fillStyle = i / 14 < rpm ? (i > 11 ? '#ff4d3d' : '#4de0a0') : '#16202a'; g.fillRect(320 + i * 13, 40, 9, 46); }
+  g.fillStyle = '#9aa4ad'; g.font = '16px sans-serif'; g.fillText('REVS', 411, 108);
+  g.fillStyle = '#f4f7ef'; g.font = 'bold 76px sans-serif'; g.fillText(gearNow, 411, 190);
+  g.font = 'bold 15px sans-serif';
+  g.fillStyle = lightG > 0.5 ? '#4de05a' : '#26303a'; g.fillText('LIGHTS', 350, 232);
+  g.fillStyle = inp.hb ? '#ff4d3d' : '#26303a'; g.fillText('BRAKE', 440, 232);
+}
+function updateCockpit(dt) {
+  cockpit.visible = cockpitG > 0.9;
+  wheelAng += (-car.steer * 1.5 - wheelAng) * Math.min(1, 14 * dt); wheelPivot.rotation.z = wheelAng; // the wheel turns smoothly with your steering
+  if (cockpit.visible) {
+    clusterT += dt;
+    if (clusterT > 0.05) { clusterT = 0; const sp = Math.hypot(car.vx, car.vz); drawCluster(Math.round(sp * MPH), clamp(sp / MAX, 0, 1)); clusterTex.needsUpdate = true; }
+  }
+}
+
 // ---------- traffic ----------
 const TCOL = [0xc0392b, 0x2c6fd8, 0xe8e8e8, 0x2b2b2b, 0x8c9399, 0x1f7a4d, 0xe0b030, 0x6a3fb5, 0xf0f0f0, 0x142a52];
 function trafficModel(kind) {
@@ -741,7 +883,7 @@ function trafficHits(dt) {
     if (!c.active) continue;
     const hh = (c.len + 4.4) / 2, dz = c.z - car.z, dx = c.wx - car.x;
     if (c.z > lo - hh && c.z < hi + hh && Math.abs(dx) < (c.w + 1.9) / 2 && Math.abs(c.y - car.y) < 2) {
-      car.hitCd = 0.5; c.wob = 1; shake = 1;
+      car.hitCd = 0.5; c.wob = 1; shake = 1; sfxCrash(0.8);
       if (!inp.adm) { // the admin's acceleration setting means nothing can slow you down, traffic included
         const k = c.dir > 0 ? 0.6 : 0.3;
         car.vx = car.vx * k + (dx > 0 ? -6 : 6); car.vz *= k;
@@ -758,7 +900,7 @@ function updateHeist(dt) {
   if (state === 'run' && !van.hit) {
     const dz = van.z - car.z, dx = van.wx - car.x;
     if (Math.abs(dz) < (van.len + 4.4) / 2 && Math.abs(dx) < (van.w + 1.9) / 2 && Math.abs(van.y - car.y) < 2.5) {
-      van.hit = true; van.slide = dx > 0 ? 6 : -6; flash(0.85); shake = 1.4;
+      van.hit = true; van.slide = dx > 0 ? 6 : -6; flash(0.85); shake = 1.4; sfxCrash(1);
       for (let i = 0; i < 16; i++) puff(van.wx + rnd(-1, 1), van.y + rnd(0.3, 1.5), van.z + rnd(-2, 2), i % 2 ? 0xffb347 : 0xbbbbbb, i % 2 ? 0.4 : 1.4, 0.8, 0.6);
       const left = timeLeft;
       finish(() => showResult('Got him!', 'You rammed the van with ' + fmt(left) + ' left on the clock.', [], 'Play again'), 1.6);
@@ -896,8 +1038,112 @@ function buildSuper(c = 0xf4f4f4) { // jet-style body, twin afterburners and glo
 const ALL = CARS.concat([{ build: buildSuper, max: 1000, secret: true }]); // ALL[6] is the secret car
 const hasSuper = () => !!(window.ORO && ORO.perks().super);
 
+
+// ---------- engine revs and gears ----------
+let rpm = 0.15, thrG = 0, gearNow = 'N'; // rpm runs from 0 (stopped) to 1 (red line)
+function engineModel(dt, vf) {
+  const p = ENGINES[carIdx] || ENGINES[0], ratio = clamp(Math.abs(vf) / MAX, 0, 1);
+  thrG += ((inp.gas ? 1 : 0) - thrG) * Math.min(1, 7 * dt);
+  let target, g = 1;
+  if (p.ev) target = 0.12 + 0.82 * Math.pow(ratio, 0.85) + 0.04 * thrG;          // electric and jet cars: one smooth gear
+  else {
+    const N = p.gears, pw = 0.8; // low gears are short and high gears are long
+    g = clamp(Math.ceil(Math.pow(ratio, pw) * N - 1e-6), 1, N);
+    const lo = Math.pow((g - 1) / N, 1 / pw), hi = Math.pow(g / N, 1 / pw), local = clamp((ratio - lo) / Math.max(hi - lo, 1e-4), 0, 1);
+    target = 0.26 + 0.74 * local;
+    if (ratio < 0.01) target = 0.16 + 0.55 * thrG; // revving the engine while stopped
+  }
+  if (car.air) target = Math.max(target, 0.35 + 0.5 * thrG); // wheels spin freely in the air
+  rpm += (target - rpm) * Math.min(1, (target > rpm ? 9 : 5) * dt); // the lag gives the revs a natural dip when you change up
+  gearNow = vf < -0.5 ? 'R' : (Math.abs(vf) < 0.7 && !inp.gas) ? 'N' : (p.ev ? 'D' : String(g));
+}
+
+// ---------- sound: all made in the browser, so there are no sound files that could fail to load ----------
+// Each car has its own engine character: pitch range, how raw the tone is, and a whine (turbo, motor or turbine).
+const ENGINES = [
+  { idle: 38, max: 210, saw: 0.5, sq: 0.35, sub: 0.7, noise: 0.12, lp0: 500, lp1: 2300, gears: 5 },                          // 0 classic: low V8 burble
+  { idle: 52, max: 330, saw: 0.6, sq: 0.25, sub: 0.35, noise: 0.10, lp0: 800, lp1: 3600, gears: 6 },                        // 1 sport: smooth V6
+  { idle: 60, max: 420, saw: 0.7, sq: 0.15, sub: 0.2, noise: 0.08, lp0: 1100, lp1: 5200, gears: 6, turbo: 0.6 },            // 2 hyper: high V12 with a turbo whistle
+  { idle: 30, max: 190, saw: 0.45, sq: 0.45, sub: 0.9, noise: 0.16, lp0: 420, lp1: 2000, gears: 5 },                        // 3 muscle: deep, rough V8
+  { idle: 80, max: 520, saw: 0.8, sq: 0.1, sub: 0.1, noise: 0.07, lp0: 1400, lp1: 6400, gears: 7 },                         // 4 prototype: screaming race engine
+  { idle: 70, max: 1500, saw: 0, sq: 0, sub: 0, noise: 0.03, lp0: 3000, lp1: 9000, gears: 1, ev: true },                    // 5 neon: electric whine
+  { idle: 60, max: 900, saw: 0.2, sq: 0, sub: 0.3, noise: 0.5, lp0: 700, lp1: 3500, gears: 1, ev: true, jet: true }         // 6 super: jet turbine
+];
+const AUD = { ctx: null, master: null, eng: null, fx: null, noiseBuf: null, v: null, prof: null };
+let lastCrash = 0;
+function applyVolumes() { if (AUD.ctx) { AUD.master.gain.value = SET.master; AUD.eng.gain.value = SET.engine; AUD.fx.gain.value = SET.fx; } }
+function audioProfile(i) { // sets the engine's character for the chosen car
+  const v = AUD.v; if (!v) return;
+  const p = ENGINES[i] || ENGINES[0]; AUD.prof = p;
+  v.o1.type = p.ev ? 'sine' : 'sawtooth'; v.o2.type = p.ev ? 'triangle' : 'square'; v.o3.type = 'triangle';
+  v.g1.gain.value = p.ev ? 0.5 : p.saw; v.g2.gain.value = p.ev ? 0.25 : p.sq; v.g3.gain.value = p.sub;
+  v.ng.gain.value = p.noise; v.lp.Q.value = p.jet ? 0.7 : 1.2;
+}
+function audioStart() { // browsers only allow sound after you click or press a key, so this runs on the first one
+  if (AUD.ctx) { if (AUD.ctx.state === 'suspended') AUD.ctx.resume().catch(() => {}); return; }
+  const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+  try {
+    const ctx = new AC(); AUD.ctx = ctx;
+    AUD.master = ctx.createGain(); AUD.master.connect(ctx.destination);
+    AUD.eng = ctx.createGain(); AUD.eng.connect(AUD.master); AUD.fx = ctx.createGain(); AUD.fx.connect(AUD.master);
+    const len = ctx.sampleRate, buf = ctx.createBuffer(1, len, ctx.sampleRate), d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1; // one second of white noise, looped for wind, tyres and bangs
+    AUD.noiseBuf = buf;
+    const loop = () => { const s = ctx.createBufferSource(); s.buffer = buf; s.loop = true; s.start(); return s; };
+    const v = AUD.v = {};
+    v.o1 = ctx.createOscillator(); v.o2 = ctx.createOscillator(); v.o3 = ctx.createOscillator();
+    v.g1 = ctx.createGain(); v.g2 = ctx.createGain(); v.g3 = ctx.createGain();
+    v.lp = ctx.createBiquadFilter(); v.lp.type = 'lowpass'; v.out = ctx.createGain(); v.out.gain.value = 0;
+    v.o1.connect(v.g1).connect(v.lp); v.o2.connect(v.g2).connect(v.lp); v.o3.connect(v.g3).connect(v.lp);
+    v.nz = loop(); v.nf = ctx.createBiquadFilter(); v.nf.type = 'bandpass'; v.ng = ctx.createGain(); v.nz.connect(v.nf).connect(v.ng).connect(v.lp);
+    v.lp.connect(v.out).connect(AUD.eng);
+    [v.o1, v.o2, v.o3].forEach(o => o.start());
+    v.wh = ctx.createOscillator(); v.wh.type = 'sine'; v.wg = ctx.createGain(); v.wg.gain.value = 0; v.wh.connect(v.wg).connect(AUD.eng); v.wh.start();
+    v.sq = loop(); v.sf = ctx.createBiquadFilter(); v.sf.type = 'bandpass'; v.sf.frequency.value = 1900; v.sf.Q.value = 6; v.sg = ctx.createGain(); v.sg.gain.value = 0; v.sq.connect(v.sf).connect(v.sg).connect(AUD.fx);
+    v.wn = loop(); v.wf = ctx.createBiquadFilter(); v.wf.type = 'lowpass'; v.wf.frequency.value = 700; v.wd = ctx.createGain(); v.wd.gain.value = 0; v.wn.connect(v.wf).connect(v.wd).connect(AUD.fx);
+    applyVolumes(); audioProfile(carIdx);
+  } catch (e) { AUD.ctx = null; AUD.v = null; } // if sound fails for any reason the game simply stays quiet
+}
+function audioUpdate(dt) { // every frame: moves the engine, tyre and wind sounds with what the car is doing
+  const v = AUD.v, ctx = AUD.ctx; if (!v || !ctx) return;
+  try {
+    const on = phase === 'play' && car3d.visible, p = AUD.prof || ENGINES[0], r = on ? rpm : 0, thr = on ? thrG : 0, t = ctx.currentTime, tc = 0.06;
+    const f = p.idle + (p.max - p.idle) * r, sp = Math.hypot(car.vx, car.vz);
+    v.o1.frequency.setTargetAtTime(f, t, tc); v.o2.frequency.setTargetAtTime(f * (p.ev ? 2.01 : 1.005), t, tc); v.o3.frequency.setTargetAtTime(f * 0.5, t, tc);
+    v.lp.frequency.setTargetAtTime(p.lp0 + (p.lp1 - p.lp0) * (0.35 * r + 0.65 * thr * r + 0.1 * thr), t, tc);
+    v.nf.frequency.setTargetAtTime(p.jet ? 900 + 3200 * r : 500 + 1800 * r, t, tc);
+    v.out.gain.setTargetAtTime(on ? (0.10 + 0.16 * thr + 0.06 * r) * (p.jet ? 1.1 : 1) : 0, t, 0.08);
+    const whine = on && (p.turbo || p.ev);
+    v.wh.frequency.setTargetAtTime(p.jet ? 700 + 2600 * r : p.ev ? 900 + 2400 * r : 1200 + 1800 * r, t, tc);
+    v.wg.gain.setTargetAtTime(whine ? (p.turbo || 0.5) * 0.035 * (0.3 + 0.7 * thr) * (0.3 + r) : 0, t, 0.1);
+    const skid = on && !car.air ? clamp(car.drift * 0.9 + (inp.brake && sp > 20 ? 0.4 : 0), 0, 1) : 0; // tyres squeal when drifting or braking hard
+    v.sg.gain.setTargetAtTime(skid * 0.12 * clamp(sp / 40, 0, 1), t, 0.05);
+    v.wd.gain.setTargetAtTime(on ? clamp(sp / MAX, 0, 1) * 0.22 + clamp(sp / 300, 0, 1) * 0.08 : 0, t, 0.15); // wind grows with speed
+    v.wf.frequency.setTargetAtTime(300 + 1500 * clamp(sp / MAX, 0, 1), t, 0.2);
+  } catch (e) {}
+}
+function sfxCrash(power) { // a thud and a crunch for hitting walls, cars and the ground
+  const ctx = AUD.ctx; if (!ctx || !AUD.noiseBuf) return;
+  const t = ctx.currentTime; if (t - lastCrash < 0.15) return; lastCrash = t;
+  const p = clamp(power, 0.2, 1);
+  try {
+    const s = ctx.createBufferSource(); s.buffer = AUD.noiseBuf; const f = ctx.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = 900 + 1500 * p;
+    const g = ctx.createGain(); g.gain.setValueAtTime(0.5 * p, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.45); s.connect(f).connect(g).connect(AUD.fx); s.start(t); s.stop(t + 0.5);
+    const o = ctx.createOscillator(); o.type = 'sine'; o.frequency.setValueAtTime(110, t); o.frequency.exponentialRampToValueAtTime(40, t + 0.3);
+    const og = ctx.createGain(); og.gain.setValueAtTime(0.5 * p, t); og.gain.exponentialRampToValueAtTime(0.001, t + 0.35); o.connect(og).connect(AUD.fx); o.start(t); o.stop(t + 0.4);
+  } catch (e) {}
+}
+function sfxBeep(f0, f1, dur, vol) { // menu clicks and selections
+  const ctx = AUD.ctx; if (!ctx) return;
+  try {
+    const t = ctx.currentTime, o = ctx.createOscillator(), g = ctx.createGain(); o.type = 'triangle';
+    o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(f1, t + dur); g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    o.connect(g).connect(AUD.fx); o.start(t); o.stop(t + dur + 0.02);
+  } catch (e) {}
+}
+
 // ---------- HUD helpers ----------
-const el = { timer: $('timer'), sub: $('sub'), track: $('raceTrack'), tag: $('vanTag'), big: $('bigText'), biome: $('biome'), hint: $('hint'), speed: $('speed'), fill: $('fill'), limit: $('limit'), vig: $('vignette'), flash: $('flash'), bar: $('raceBar'), back: $('backBtn') };
+const el = { timer: $('timer'), sub: $('sub'), track: $('raceTrack'), tag: $('vanTag'), big: $('bigText'), biome: $('biome'), hint: $('hint'), speed: $('speed'), fill: $('fill'), limit: $('limit'), vig: $('vignette'), flash: $('flash'), bar: $('raceBar'), back: $('backBtn'), gear: $('gear'), clock: $('clock') };
 const HINTS = {
   free: 'C camera · R reset · M map · Space + A/D drift · Esc menu',
   race: 'W go · S brake · C camera · R restart · Esc menu',
@@ -930,6 +1176,8 @@ function stepState(dt) {
 }
 const v3 = new THREE.Vector3();
 function updateHud(speedNow) {
+  const gtxt = 'Gear ' + gearNow; if (el.gear.textContent !== gtxt) el.gear.textContent = gtxt;
+  const ctxt = dayMode && phase === 'play' ? fmtClock(curMin) : ''; if (el.clock.textContent !== ctxt) el.clock.textContent = ctxt;
   const mph = Math.round(speedNow * MPH); el.speed.textContent = mph; el.fill.style.width = Math.min(100, mph / MAXMPH * 100) + '%';
   if (MODE === 'race') {
     el.timer.textContent = fmt(state === 'end' ? raceTime : runT);
@@ -1024,6 +1272,7 @@ function resetCar() {
   car.pz = car.z; car.y = Math.max(height(car.x, car.z) + GO, WLV + 0.22);
 }
 let lastCx = 1e9, lastCz = 1e9, camYaw = 0, camPos = new THREE.Vector3(0, 10, -15), wheelRot = 0, camMode = 0, glideMsg = false;
+let camDist = 11, camHgt = 4.2; const camTarget = new THREE.Vector3(), tmpV = new THREE.Vector3(), cockV = new THREE.Vector3(), lookV = new THREE.Vector3(), lookC = new THREE.Vector3();
 function rebuild(cx, cz) {
   lastCx = cx; lastCz = cz;
   buildTerrain(Math.round(cx / CELL) * CELL, Math.round(cz / CELL) * CELL);
@@ -1050,13 +1299,13 @@ function toModes() { // the Back button, and the Esc key
 function toPick() { applyPerks(); $('trafficPick').classList.toggle('hidden', pendingMode !== 'motorway'); phase = 'select'; show('pick'); }
 function chooseMode(m) {
   pendingMode = m;
-  if ((m === 'free' || m === 'motorway') && window.ORO && ORO.ready()) { // free roam: choose a name first (the motorway lets the admin sign in too)
+  if (netMode === 'online' && (m === 'free' || m === 'motorway') && window.ORO && ORO.ready()) { // free roam: choose a name first (the motorway lets the admin sign in too)
     $('nameNote').textContent = m === 'free' ? 'Letters and numbers only, 3 to 12 characters. Everyone online will see it.'
       : 'The motorway is a solo mode, so nobody else sees you. Sign in with your name to use admin or super car perks, or play offline.';
     phase = 'name'; show('name'); ORO.openNameScreen();
-  } else toPick();
+  } else { if (netMode === 'offline' && window.ORO) ORO.leave(); toPick(); }
 }
-function pickCar(i) { if (!ALL[i] || (ALL[i].secret && !hasSuper())) return; carIdx = i; launch(); }
+function pickCar(i) { if (!ALL[i] || (ALL[i].secret && !hasSuper())) return; carIdx = i; sfxBeep(420, 900, 0.18, 0.18); launch(); }
 function launch() {
   MODE = pendingMode; const free = MODE === 'free', mw = MODE === 'motorway';
   if (ALL[carIdx].secret && !hasSuper()) carIdx = 0; // the secret car is only for people who have it
@@ -1069,6 +1318,7 @@ function launch() {
   model = ALL[carIdx].build(paint); body.add(model.group); wheels = model.wheels; hood = model.hood; tails = model.tails;
   wings.forEach(w => { w.position.y = model.wingY; }); bar.position.y = model.roof + 0.07; bar.visible = MODE === 'heist';
   car3d.visible = true;
+  layoutCockpit(); positionLamps(); audioProfile(carIdx); rpm = 0.16; thrG = 0; cockpitG = camMode === 2 ? 1 : 0; camDist = 11; camHgt = 4.2; sfxBeep(110, 240, 0.4, 0.2); // fit the cockpit, lights and engine sound to this car
   if (free) car.z = 0;
   resetCar();
   van.g.visible = MODE === 'heist'; traffic.forEach(c => { c.active = false; c.g.visible = false; });
@@ -1092,12 +1342,14 @@ function launch() {
   for (const k in keys) keys[k] = false;
   show(null); $('hud').classList.remove('hidden'); if (document.activeElement) document.activeElement.blur();
   phase = 'play';
-  if (window.ORO) { if (free) ORO.enter(carIdx, paintIdx); else ORO.leave(); } // join (or leave) the shared online free roam
+  if (window.ORO) { if (free && netMode === 'online') ORO.enter(carIdx, paintIdx); else ORO.leave(); } // join (or leave) the shared online free roam; offline you are alone
 }
 
 // ---------- input ----------
 addEventListener('keydown', e => {
-  if (phase === 'title') { phase = 'modes'; show('modes'); e.preventDefault(); return; }
+  audioStart();
+  if (!$('settings').classList.contains('hidden')) { if (e.key === 'Escape') closeSettings(); return; }
+  if (phase === 'title') { if (e.target && e.target.tagName === 'BUTTON') return; startGame(e.key === '2' ? 'offline' : 'online'); e.preventDefault(); return; } // any key = online, 2 = offline
   if (phase === 'name') { // typing a name or the admin password: the game ignores every other key
     if (e.key === 'Escape') { const pw = $('pw'); if (pw && !pw.classList.contains('hidden')) $('pwCancel').click(); else toModes(); }
     return;
@@ -1125,7 +1377,26 @@ $('again').addEventListener('click', launch);
 $('changeMode').addEventListener('click', toModes);
 $('trafficBtn').addEventListener('click', () => { setTraffic(!trafficOn); $('trafficBtn').blur(); });
 $('trafficPick').addEventListener('click', () => { setTraffic(!trafficOn); $('trafficPick').blur(); });
-$('start').addEventListener('click', () => { if (phase === 'title') { phase = 'modes'; show('modes'); } });
+// ---------- start screen (online or offline), sound settings and sounds for buttons ----------
+function updateNetUI() { $('netBadge').textContent = netMode === 'online' ? 'Playing online' : 'Playing offline'; }
+function startGame(m) { // from the start screen
+  netMode = m; updateNetUI(); phase = 'modes'; show('modes');
+  if (m === 'offline' && window.ORO) ORO.leave();
+}
+function openSettings() {
+  $('setMaster').value = Math.round(SET.master * 100); $('setEngine').value = Math.round(SET.engine * 100); $('setFx').value = Math.round(SET.fx * 100);
+  $('settings').classList.remove('hidden'); $('setClose').focus();
+}
+function closeSettings() { $('settings').classList.add('hidden'); saveSettings(); }
+$('playOnline').addEventListener('click', () => { if (phase === 'title') startGame('online'); });
+$('playOffline').addEventListener('click', () => { if (phase === 'title') startGame('offline'); });
+$('netSwitch').addEventListener('click', () => { phase = 'title'; show('start'); });
+$('settingsBtn1').addEventListener('click', openSettings);
+$('settingsBtn2').addEventListener('click', openSettings);
+[['setMaster', 'master'], ['setEngine', 'engine'], ['setFx', 'fx']].forEach(([id, k]) => $(id).addEventListener('input', e => { SET[k] = clamp(e.target.value / 100, 0, 1); applyVolumes(); }));
+$('setClose').addEventListener('click', closeSettings);
+addEventListener('pointerdown', audioStart); // the first click or key press switches the sound on
+document.addEventListener('click', e => { const b = e.target.closest ? e.target.closest('button') : null; if (b) sfxBeep(700, 520, 0.07, 0.12); });
 
 // ---------- car selection: the rotating previews and the colour picker ----------
 const PW = 440, PH = 280, carRow = $('carRow'), cards = [];
@@ -1195,7 +1466,7 @@ function wallCheck() { // concrete and steel keep you on the track and motorway
       const scrub = clamp(Math.abs(vlat) * 0.01, 0, 0.15); car.vx *= 1 - scrub; car.vz *= 1 - scrub;
     }
     car.yaw += (roadYaw(car.z) - car.yaw) * 0.15;
-    if (Math.abs(vlat) > 4) { shake = Math.max(shake, Math.min(1, Math.abs(vlat) / 12)); for (let i = 0; i < 4; i++) puff(car.x - n * 1.1 * nx, car.y + 0.5, car.z - n * 1.1 * nz, 0xffb347, 0.3, 0.9, 0.3); }
+    if (Math.abs(vlat) > 4) { sfxCrash(Math.abs(vlat) / 18); shake = Math.max(shake, Math.min(1, Math.abs(vlat) / 12)); for (let i = 0; i < 4; i++) puff(car.x - n * 1.1 * nx, car.y + 0.5, car.z - n * 1.1 * nz, 0xffb347, 0.3, 0.9, 0.3); }
   }
 }
 
@@ -1280,7 +1551,7 @@ function physStep(h, playing) {
     car.y += car.vy * h;
     if (car.y <= gY) {
       if (!adm) vf *= 1 - clamp((-car.vy - 10) / 100, 0, 0.25) * (wetNow ? 0.4 : 1);
-      susV -= clamp(-car.vy * 0.3, 0, 6); // the body squashes down on the springs when you land
+      susV -= clamp(-car.vy * 0.3, 0, 6); if (car.vy < -12) sfxCrash(clamp(-car.vy / 50, 0.2, 0.6)); // the body squashes down on the springs when you land
       car.vx = nfx * vf + nfz * vl; car.vz = nfz * vf - nfx * vl; car.y = gY; car.vy = 0; car.air = false;
     }
   }
@@ -1334,7 +1605,7 @@ function update(dt) {
   wings.forEach(w => { w.scale.set(Math.max(wingG, 0.001), 0.3 + 0.7 * wingG, 0.3 + 0.7 * wingG); w.visible = wingG > 0.02; });
   const gm = free && wingG > 0.6;
   if (gm !== glideMsg) { glideMsg = gm; el.sub.textContent = gm ? 'Gliding · W level · S dive · A D turn' : ''; }
-  const braking = inp.brake || inp.endBrake || inp.hb; tails.forEach(m => m.material.emissive.setHex(braking ? 0xff3030 : 0x660000));
+  const braking = inp.brake || inp.endBrake || inp.hb; tails.forEach(m => m.material.emissive.setHex(braking ? 0xff3030 : lightG > 0.5 ? 0xaa1010 : 0x660000));
   if (bar.visible) { const f = Math.floor(time * 8) % 2; barR.material.emissive.setHex(f ? 0xff1010 : 0x220000); barB.material.emissive.setHex(f ? 0x000022 : 0x1030ff); }
   wheelRot += vf * dt / 0.38; wheels.forEach(o => { o.w.rotation.x = wheelRot; if (o.front) o.pivot.rotation.y = car.steer * 0.4; });
 
@@ -1368,33 +1639,40 @@ function update(dt) {
   scene.fog.near = TH.fogN - 120 * cS; scene.fog.far = (MODE === 'race' ? TH.fogF : Math.min(TH.fogF, 600)) - 220 * cS;
   if (free) { const name = cL > 0.5 ? 'Lake district' : cS > 0.5 ? 'Snowy peaks' : 'Starter fields'; if (name !== biomeName) { biomeName = name; el.biome.textContent = name; } }
 
+  engineModel(dt, vf); updateCockpit(dt); audioUpdate(dt);
+
   // camera (follows closer at high speed than before, so the car stays big on screen)
   const speedNow = Math.hypot(car.vx, car.vz), spd = clamp(speedNow / MAX, 0, 1);
   if (MODE === 'motorway') mwTop = Math.max(mwTop, speedNow);
   camYaw += Math.atan2(Math.sin(car.yaw - camYaw), Math.cos(car.yaw - camYaw)) * Math.min(1, 4 * dt);
-  if (camMode === 2) {
-    car3d.updateMatrixWorld(); const p = new THREE.Vector3(0, hood[0], hood[1]).applyMatrix4(car3d.matrixWorld);
-    camera.position.copy(p);
-  } else {
-    const dist = camMode === 0 ? 11 + spd * 4 : 7, hgt = camMode === 0 ? 4.2 : 2.6, camRate = 14 + 14 * Math.min(speedNow / 111, 2);
-    camPos.lerp(new THREE.Vector3(car.x - Math.sin(camYaw) * dist, car.y + hgt, car.z - Math.cos(camYaw) * dist), Math.min(1, camRate * dt));
-    camera.position.copy(camPos); camera.position.y = Math.max(camera.position.y, groundAt(camPos.x, camPos.z) + 1.5);
-  }
+  // camera views blend smoothly: behind the car (far or near) and the cockpit slide into each other instead of jumping
+  cockpitG += ((camMode === 2 ? 1 : 0) - cockpitG) * Math.min(1, 6 * dt);
+  camDist += ((camMode === 1 ? 7 : 11 + spd * 4) - camDist) * Math.min(1, 5 * dt); camHgt += ((camMode === 1 ? 2.6 : 4.2) - camHgt) * Math.min(1, 5 * dt);
+  const camRate = 14 + 14 * Math.min(speedNow / 111, 2);
+  camTarget.set(car.x - Math.sin(camYaw) * camDist, car.y + camHgt, car.z - Math.cos(camYaw) * camDist);
+  camPos.lerp(camTarget, Math.min(1, camRate * dt));
+  tmpV.copy(camPos); tmpV.y = Math.max(tmpV.y, groundAt(camPos.x, camPos.z) + 1.5);
+  if (cockpitG > 0.002) { car3d.updateMatrixWorld(); cockV.set(0, hood[0], hood[1]).applyMatrix4(car3d.matrixWorld); camera.position.lerpVectors(tmpV, cockV, cockpitG); }
+  else camera.position.copy(tmpV);
   shake = Math.max(0, shake - dt * 2.5);
   const amp = shake * 0.35 + spd * spd * 0.04; camera.position.x += rnd(-amp, amp); camera.position.y += rnd(-amp, amp);
-  if (camMode === 2) camera.lookAt(camera.position.x + nfx * 20, camera.position.y + 0.3, camera.position.z + nfz * 20);
-  else camera.lookAt(car.x + nfx * 6, car.y + 1.4, car.z + nfz * 6);
+  lookV.set(car.x + nfx * 6, car.y + 1.4, car.z + nfz * 6); lookC.set(camera.position.x + nfx * 20, camera.position.y + 0.3, camera.position.z + nfz * 20);
+  lookV.lerp(lookC, cockpitG); camera.lookAt(lookV);
   camera.fov = 62 + spd * 26; camera.updateProjectionMatrix();
   el.vig.style.opacity = playing ? (0.05 + 0.75 * spd * spd).toFixed(2) : 0;
 
-  // sun, sky dome, ridges and shadows follow the car
-  sky.position.set(car.x, 0, car.z); clouds.position.set(car.x, 0, car.z); clouds.rotation.y = time * 0.004;
+  // time of day, then the sun, moon, stars, sky dome, ridges, lights and shadows follow the car
+  updateTime(dt, false);
+  sky.position.set(car.x, 0, car.z); clouds.position.set(car.x, 0, car.z); clouds.rotation.y = time * 0.004; stars.position.set(car.x, 0, car.z);
   ridges.forEach(r => { r.position.set(car.x, 0, car.z); r.material.color.copy(tint); });
   sunPos.set(car.x + sunDir.x * 1700, sunDir.y * 1700, car.z + sunDir.z * 1700);
   sunCore.position.copy(sunPos); sunCorona.position.copy(sunPos); sunHalo.position.copy(sunPos);
+  moon.position.set(car.x - sunDir.x * 1650, -sunDir.y * 1650, car.z - sunDir.z * 1650);
   sunCorona.material.rotation = time * 0.01;
   sunLight.position.set(car.x + sunDir.x * 250, car.y + sunDir.y * 250, car.z + sunDir.z * 250);
   sunLight.target.position.set(car.x, car.y, car.z);
+  moonLight.position.set(car.x - sunDir.x * 250, car.y - sunDir.y * 250, car.z - sunDir.z * 250); moonLight.target.position.set(car.x, car.y, car.z);
+  headLights.forEach(l => { l.intensity = lightG * 2.4; }); lamps.forEach(sp => { sp.material.opacity = lightG * 0.9; });
 
   updateHud(speedNow);
   if (playing && free) drawMap();
@@ -1433,5 +1711,6 @@ resetCar();
 rebuild(car.x, car.z);
 sizeMap();
 setPaint(0); // starts on red; click a colour on the car screen to change it
-window.focus();
+updateNetUI(); window.focus();
+requestAnimationFrame(() => requestAnimationFrame(() => { const ld = $('loading'); if (ld) { ld.classList.add('done'); setTimeout(() => ld.classList.add('hidden'), 450); } })); // loading screen away once the world is drawn
 })();
