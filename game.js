@@ -32,6 +32,7 @@ const SET = { master: 0.8, engine: 0.8, fx: 0.8 };
 try { const o = JSON.parse(localStorage.getItem('fd3d_settings') || 'null'); if (o) for (const k in SET) if (typeof o[k] === 'number') SET[k] = clamp(o[k], 0, 1); } catch (e) {}
 const saveSettings = () => { try { localStorage.setItem('fd3d_settings', JSON.stringify(SET)); } catch (e) {} };
 let netMode = 'online'; // chosen on the start screen: 'online' (other players, saved account) or 'offline' (just you)
+let heistRole = 'police'; // heist: 'police' chases the black van, 'getaway' escapes the police
 const inp = { gas: false, brake: false, hb: false, steer: 0, endBrake: false, adm: 0 }; // this frame's driving input
 
 // ---------- world shape (depends on the mode) ----------
@@ -794,6 +795,61 @@ function updateVan(dt) {
   van.z += van.v * dt; placeVan();
 }
 
+// ---------- heist, getaway side: the police car that chases you ----------
+// It uses the same engine curve as a car and the same 250 mph cap as you. Far behind it goes flat out, close behind it is a touch slower,
+// so a clean drive keeps you ahead and a crash into traffic lets it catch up. It switches lanes to line up on you and brakes for traffic.
+const cop = { g: null, m: null, z: 0, off: LANE[1], lane: 1, v: 0, t: 1, hit: false, spin: 0, slide: 0, yawOff: 0, wx: 0, y: 0, w: 2.0, len: 4.6, wr: 0, barR: null, barB: null };
+function initCop() {
+  if (cop.g) return;
+  const m = buildSport(0xf4f4f4); cop.m = m; cop.g = m.group;
+  part(m.group, 1.96, 0.1, 0.14, 0x1d3f9c, 0, 0.5, 2.3);      // blue front bumper
+  cop.barR = part(m.group, 0.5, 0.12, 0.3, 0xff2020, 0.3, m.roof + 0.07, -0.55, 0, 0x220000);   // flashing light bar
+  cop.barB = part(m.group, 0.5, 0.12, 0.3, 0x2050ff, -0.3, m.roof + 0.07, -0.55, 0, 0x000022);
+  cop.g.visible = false; scene.add(cop.g);
+}
+function placeCop() {
+  const z = cop.z, len = roadLen(z);
+  cop.wx = roadX(z) + cop.off * len; cop.y = roadH(z) + 0.12;
+  cop.g.position.set(cop.wx, cop.y, z);
+  cop.g.rotation.set(-Math.atan2(roadH(z + 2) - roadH(z - 2), 4), roadYaw(z) + cop.yawOff + cop.spin, 0, 'YXZ');
+}
+const copLaneClear = (L, ahead) => !traffic.some(c => c.active && c.dir > 0 && c.lane === L && c.z > cop.z - (c.len / 2 + 5) && c.z < cop.z + ahead + c.len / 2);
+function updateCop(dt) {
+  if (cop.hit) { cop.v *= Math.exp(-1.6 * dt); cop.z += cop.v * dt; placeCop(); return; }
+  const pLat = (car.x - roadX(car.z)) / roadLen(car.z), gap = car.z - cop.z, here = cop.lane; // gap: metres between you and it (positive = it is behind you)
+  cop.t -= dt;
+  const blocked = !copLaneClear(here, 22 + cop.v * 0.7);
+  if (cop.t <= 0 || blocked) {
+    let want = 0, best = 1e9; LANE.forEach((x, L) => { const d = Math.abs(x - pLat); if (d < best) { best = d; want = L; } });
+    want = clamp(want, here - 1, here + 1); // one lane at a time
+    if (!copLaneClear(want, 30 + cop.v * 0.6)) { const opts = [here - 1, here + 1].filter(o => o >= 0 && o <= 2 && copLaneClear(o, 30 + cop.v * 0.6)); want = opts.length ? opts[0] : here; }
+    cop.lane = want; cop.t = rnd(0.6, 1.2);
+  }
+  const top = MAX * (gap > 90 ? 1 : 0.975), k = gap > 90 ? 1.12 : 0.96;
+  if (gap < -10) cop.v += (Math.max(car.vz - 6, 0) - cop.v) * Math.min(1, 1.5 * dt); // it got ahead of you: ease off and let you pass
+  else if (cop.v < top) cop.v += (8 + 34 * (1 - Math.pow(cop.v / top, 3))) * k * dt;
+  else cop.v += (top - cop.v) * Math.min(1, 2 * dt);
+  let lead = null, lg = 1e9;
+  for (const c of traffic) if (c.active && c.dir > 0 && c.lane === cop.lane) { const g = c.z - cop.z - (c.len + cop.len) / 2; if (g > -1 && g < lg) { lg = g; lead = c; } }
+  if (lead && lg < 40) cop.v = Math.min(cop.v, Math.max(lead.v + (lg - 8) * 0.8, 0)); // never ploughs into traffic
+  cop.v = Math.min(cop.v, MAX); // the 250 mph limit applies to the police too
+  const prev = cop.off; cop.off += clamp(LANE[cop.lane] - cop.off, -5.5 * dt, 5.5 * dt);
+  cop.yawOff = Math.atan2((cop.off - prev) / Math.max(dt, 1e-4), Math.max(cop.v, 10));
+  cop.z += cop.v * dt; placeCop();
+  cop.wr += cop.v * dt / 0.38; cop.m.wheels.forEach(o => { o.w.rotation.x = cop.wr; });
+  const f = Math.floor(time * 8) % 2; cop.barR.material.emissive.setHex(f ? 0xff1010 : 0x220000); cop.barB.material.emissive.setHex(f ? 0x000022 : 0x1030ff);
+}
+function copCatch() { // the police touch your car: you are busted
+  if (state !== 'run' || cop.hit) return;
+  const dz = cop.z - car.z, dx = cop.wx - car.x;
+  if (Math.abs(dz) < (cop.len + 4.4) / 2 && Math.abs(dx) < (cop.w + 1.9) / 2 && Math.abs(cop.y - car.y) < 2.5) {
+    cop.hit = true; flash(0.85); shake = 1.4; sfxCrash(1);
+    for (let i = 0; i < 16; i++) puff(cop.wx + rnd(-1, 1), cop.y + rnd(0.3, 1.5), cop.z + rnd(-2, 2), i % 2 ? 0xffb347 : 0xbbbbbb, i % 2 ? 0.4 : 1.4, 0.8, 0.6);
+    const left = timeLeft;
+    finish(() => showResult('Busted!', 'The police caught you with ' + fmt(left) + ' left on the clock.', [], 'Try again'), 1.6);
+  }
+}
+
 // ---------- race rivals ----------
 const aiCars = [];
 function makeRivals() {
@@ -849,7 +905,7 @@ function respawn(c, init) {
   for (let t = 0; t < 10; t++) {
     const z = init ? car.z + rnd(70, 1200) : (c.dir < 0 || c.v < car.vz) ? car.z + rnd(650, 1300) : car.z - rnd(250, 420);
     c.z = z;
-    if (!traffic.some(o => o !== c && o.active && o.dir === c.dir && o.lane === c.lane && Math.abs(o.z - z) < (o.len + c.len) / 2 + 40) && !(MODE === 'heist' && c.dir > 0 && c.lane === van.lane && Math.abs(z - van.z) < 40)) break;
+    if (!traffic.some(o => o !== c && o.active && o.dir === c.dir && o.lane === c.lane && Math.abs(o.z - z) < (o.len + c.len) / 2 + 40) && !(MODE === 'heist' && c.dir > 0 && c.lane === (heistRole === 'police' ? van : cop).lane && Math.abs(z - (heistRole === 'police' ? van : cop).z) < 40)) break;
   }
   c.active = true; c.wob = 0; c.g.visible = true;
 }
@@ -896,7 +952,9 @@ function trafficHits(dt) {
   }
 }
 function updateHeist(dt) {
-  updateTraffic(dt); updateVan(dt); trafficHits(dt);
+  updateTraffic(dt); trafficHits(dt);
+  if (heistRole === 'getaway') { updateCop(dt); copCatch(); return; }
+  updateVan(dt);
   if (state === 'run' && !van.hit) {
     const dz = van.z - car.z, dx = van.wx - car.x;
     if (Math.abs(dz) < (van.len + 4.4) / 2 && Math.abs(dx) < (van.w + 1.9) / 2 && Math.abs(van.y - car.y) < 2.5) {
@@ -1154,7 +1212,7 @@ const limitText = () => (MODE === 'motorway' ? 'Top speed ' : 'Limit ') + MAXMPH
 const dots = [0, 1, 2, 3].map(i => { const d = document.createElement('i'); if (i === 0) d.className = 'you'; el.track.appendChild(d); return d; });
 function big(text, short) { el.big.textContent = text; el.big.classList.remove('pop'); void el.big.offsetWidth; el.big.classList.add('pop'); bigT = short ? 0.9 : -1; }
 function flash(a) { el.flash.style.transition = 'none'; el.flash.style.opacity = a; void el.flash.offsetWidth; el.flash.style.transition = 'opacity .7s'; el.flash.style.opacity = 0; }
-const SCREENS = ['start', 'modes', 'name', 'pick', 'result'];
+const SCREENS = ['start', 'modes', 'role', 'name', 'pick', 'result'];
 const show = id => SCREENS.forEach(s => $(s).classList.toggle('hidden', s !== id));
 function showResult(title, text, rows, label) {
   $('resTitle').textContent = title; $('resText').textContent = text;
@@ -1167,11 +1225,11 @@ function stepState(dt) {
   if (bigT > 0) { bigT -= dt; if (bigT <= 0) el.big.textContent = ''; }
   if (state === 'count') {
     const before = Math.ceil(countT); countT -= dt;
-    if (countT <= 0) { state = 'run'; runT = 0; big(MODE === 'heist' ? 'CHASE!' : 'GO!', true); }
+    if (countT <= 0) { state = 'run'; runT = 0; big(MODE === 'heist' ? (heistRole === 'police' ? 'CHASE!' : 'ESCAPE!') : 'GO!', true); }
     else if (Math.ceil(countT) !== before) big(String(Math.ceil(countT)));
   } else if (state === 'run') {
     runT += dt;
-    if (MODE === 'heist') { timeLeft -= dt; if (timeLeft <= 0) { timeLeft = 0; finish(() => showResult('He got away', 'The van vanished into the traffic. You ran out of time.', [], 'Try again'), 1.2); } }
+    if (MODE === 'heist') { timeLeft -= dt; if (timeLeft <= 0) { timeLeft = 0; finish(() => heistRole === 'police' ? showResult('He got away', 'The van vanished into the traffic. You ran out of time.', [], 'Try again') : showResult('You escaped!', 'The police never caught you. You survived all 3 minutes.', [], 'Play again'), 1.2); } }
   } else if (state === 'end' && endFn) { endT -= dt; if (endT <= 0) { const f = endFn; endFn = null; f(); } }
 }
 const v3 = new THREE.Vector3();
@@ -1189,9 +1247,10 @@ function updateHud(speedNow) {
   } else if (MODE === 'heist') {
     const s = Math.ceil(timeLeft); el.timer.textContent = Math.floor(s / 60) + ':' + (s % 60 < 10 ? '0' : '') + (s % 60);
     el.timer.classList.toggle('urgent', timeLeft < 30 && state === 'run');
-    const d = van.z - car.z; el.sub.textContent = van.hit ? 'Caught!' : d >= 0 ? 'Van ' + Math.round(d) + ' m ahead' : 'Van ' + Math.round(-d) + ' m behind you';
-    v3.set(van.wx, van.y + 3.4, van.z).project(camera);
-    if (!van.hit && v3.z < 1 && Math.abs(v3.x) < 1.05 && Math.abs(v3.y) < 1.05) { el.tag.style.display = 'block'; el.tag.style.left = (v3.x * 0.5 + 0.5) * innerWidth + 'px'; el.tag.style.top = (-v3.y * 0.5 + 0.5) * innerHeight + 'px'; }
+    const tg = heistRole === 'police' ? van : cop, nm = heistRole === 'police' ? 'Van' : 'Police', d = tg.z - car.z;
+    el.sub.textContent = tg.hit ? (heistRole === 'police' ? 'Caught!' : 'Busted!') : d >= 0 ? nm + ' ' + Math.round(d) + ' m ahead' : nm + ' ' + Math.round(-d) + ' m behind you';
+    v3.set(tg.wx, tg.y + 3.4, tg.z).project(camera);
+    if (!tg.hit && v3.z < 1 && Math.abs(v3.x) < 1.05 && Math.abs(v3.y) < 1.05) { el.tag.style.display = 'block'; el.tag.style.left = (v3.x * 0.5 + 0.5) * innerWidth + 'px'; el.tag.style.top = (-v3.y * 0.5 + 0.5) * innerHeight + 'px'; }
     else el.tag.style.display = 'none';
   } else if (MODE === 'motorway') {
     el.timer.textContent = (Math.max(0, car.z) / MI).toFixed(2) + ' mi';
@@ -1299,16 +1358,17 @@ function toModes() { // the Back button, and the Esc key
 function toPick() { applyPerks(); $('trafficPick').classList.toggle('hidden', pendingMode !== 'motorway'); phase = 'select'; show('pick'); }
 function chooseMode(m) {
   pendingMode = m;
+  if (m === 'heist') { phase = 'role'; show('role'); return; } // heist: choose a side first
   if (netMode === 'online' && (m === 'free' || m === 'motorway') && window.ORO && ORO.ready()) { // free roam: choose a name first (the motorway lets the admin sign in too)
     $('nameNote').textContent = m === 'free' ? 'Letters and numbers only, 3 to 12 characters. Everyone online will see it.'
       : 'The motorway is a solo mode, so nobody else sees you. Sign in with your name to use admin or super car perks, or play offline.';
     phase = 'name'; show('name'); ORO.openNameScreen();
   } else { if (netMode === 'offline' && window.ORO) ORO.leave(); toPick(); }
 }
-function pickCar(i) { if (!ALL[i] || (ALL[i].secret && !hasSuper())) return; carIdx = i; sfxBeep(420, 900, 0.18, 0.18); launch(); }
+function pickCar(i) { if (!ALL[i] || (ALL[i].secret && !hasSuper()) || (ALL[i].secret && pendingMode === 'heist')) return; carIdx = i; sfxBeep(420, 900, 0.18, 0.18); launch(); }
 function launch() {
   MODE = pendingMode; const free = MODE === 'free', mw = MODE === 'motorway';
-  if (ALL[carIdx].secret && !hasSuper()) carIdx = 0; // the secret car is only for people who have it
+  if (ALL[carIdx].secret && (!hasSuper() || MODE === 'heist')) carIdx = 0; // the secret car is only for people who have it, and never in heist
   WLV = free ? WL : -1e4; MAXMPH = (free || mw) ? ALL[carIdx].max : 250; MAX = MAXMPH / MPH; // the motorway never caps a car: 250 stays 250, the 1000 mph car stays 1000
   HW = { free: 6.4, race: 8.4, heist: 15.8, motorway: 15.8 }[MODE]; RP = free ? 12 : 18;
   road.material.map = roadTex[MODE]; road.material.needsUpdate = true;
@@ -1316,18 +1376,19 @@ function launch() {
   applyTheme(THEMES[MODE]);
   if (model) { body.remove(model.group); disposeGroup(model.group); }
   model = ALL[carIdx].build(paint); body.add(model.group); wheels = model.wheels; hood = model.hood; tails = model.tails;
-  wings.forEach(w => { w.position.y = model.wingY; }); bar.position.y = model.roof + 0.07; bar.visible = MODE === 'heist';
+  wings.forEach(w => { w.position.y = model.wingY; }); bar.position.y = model.roof + 0.07; bar.visible = MODE === 'heist' && heistRole === 'police';
   car3d.visible = true;
   layoutCockpit(); positionLamps(); audioProfile(carIdx); rpm = 0.16; thrG = 0; cockpitG = camMode === 2 ? 1 : 0; camDist = 11; camHgt = 4.2; sfxBeep(110, 240, 0.4, 0.2); // fit the cockpit, lights and engine sound to this car
   if (free) car.z = 0;
   resetCar();
-  van.g.visible = MODE === 'heist'; traffic.forEach(c => { c.active = false; c.g.visible = false; });
+  van.g.visible = MODE === 'heist' && heistRole === 'police'; if (cop.g) cop.g.visible = MODE === 'heist' && heistRole === 'getaway'; traffic.forEach(c => { c.active = false; c.g.visible = false; });
   aiCars.forEach(a => { scene.remove(a.g); disposeGroup(a.g); }); aiCars.length = 0;
   if (MODE === 'race') makeRivals();
   if (MODE === 'heist') {
     initTraffic(); timeLeft = 180;
-    Object.assign(van, { z: 350, off: LANE[1], lane: 1, v: VAN_BASE, t: 2, boost: 0, bt: rnd(8, 14), hit: false, spin: 0, slide: 0, yawOff: 0 });
-    traffic.forEach(c => respawn(c, true)); updateTraffic(0); placeVan();
+    if (heistRole === 'police') Object.assign(van, { z: 350, off: LANE[1], lane: 1, v: VAN_BASE, t: 2, boost: 0, bt: rnd(8, 14), hit: false, spin: 0, slide: 0, yawOff: 0 });
+    else { initCop(); cop.g.visible = true; Object.assign(cop, { z: -170, off: LANE[1], lane: 1, v: 0, t: 1, hit: false, spin: 0, slide: 0, yawOff: 0, wr: 0 }); }
+    traffic.forEach(c => respawn(c, true)); updateTraffic(0); if (heistRole === 'police') placeVan(); else placeCop();
   }
   if (mw) { initTraffic(); if (trafficOn) { traffic.forEach(c => respawn(c, true)); updateTraffic(0); } }
   rebuild(car.x, car.z);
@@ -1336,7 +1397,9 @@ function launch() {
   state = (free || mw) ? 'run' : 'count'; countT = 3; el.big.textContent = ''; if (!(free || mw)) big('3');
   el.limit.textContent = limitText(); el.hint.textContent = HINTS[MODE];
   el.timer.textContent = ''; el.timer.classList.remove('urgent'); el.sub.textContent = ''; el.tag.style.display = 'none';
-  el.bar.style.display = MODE === 'race' ? 'block' : 'none'; el.biome.style.display = free ? 'block' : 'none'; mapEl.style.display = free ? 'block' : 'none';
+  el.bar.style.display = MODE === 'race' ? 'block' : 'none'; biomeName = ''; el.biome.style.display = (free || MODE === 'heist') ? 'block' : 'none';
+  if (MODE === 'heist') { el.biome.textContent = heistRole === 'police' ? 'POLICE: chase the van and ram it' : 'GETAWAY DRIVER: escape the police'; el.tag.textContent = heistRole === 'police' ? 'VAN' : 'POLICE'; }
+   mapEl.style.display = free ? 'block' : 'none';
   $('trafficBtn').style.display = mw ? 'block' : 'none'; setTraffic(trafficOn);
   bigMap = false; sizeMap();
   for (const k in keys) keys[k] = false;
@@ -1355,6 +1418,7 @@ addEventListener('keydown', e => {
     return;
   }
   if (phase === 'modes') { const i = '1234'.indexOf(e.key); if (i >= 0 && e.key.length === 1) chooseMode(MODES[i]); return; }
+  if (phase === 'role') { if (e.key === '1') { heistRole = 'police'; toPick(); } else if (e.key === '2') { heistRole = 'getaway'; toPick(); } else if (e.key === 'Escape' || e.key === 'Backspace') toModes(); return; }
   if (phase === 'select') { const i = '1234567'.indexOf(e.key); if (i >= 0 && e.key.length === 1) pickCar(i); else if (e.key === 'Escape' || e.key === 'Backspace') toModes(); return; }
   if (e.target && e.target.tagName === 'INPUT') { if (e.key === 'Escape') e.target.blur(); return; } // typing in the admin box: no driving
   if (e.code === 'Escape') { toModes(); return; }
@@ -1395,6 +1459,9 @@ $('settingsBtn1').addEventListener('click', openSettings);
 $('settingsBtn2').addEventListener('click', openSettings);
 [['setMaster', 'master'], ['setEngine', 'engine'], ['setFx', 'fx']].forEach(([id, k]) => $(id).addEventListener('input', e => { SET[k] = clamp(e.target.value / 100, 0, 1); applyVolumes(); }));
 $('setClose').addEventListener('click', closeSettings);
+$('rolePolice').addEventListener('click', () => { heistRole = 'police'; toPick(); });
+$('roleGetaway').addEventListener('click', () => { heistRole = 'getaway'; toPick(); });
+$('roleBack').addEventListener('click', toModes);
 addEventListener('pointerdown', audioStart); // the first click or key press switches the sound on
 document.addEventListener('click', e => { const b = e.target.closest ? e.target.closest('button') : null; if (b) sfxBeep(700, 520, 0.07, 0.12); });
 
@@ -1410,7 +1477,7 @@ ALL.forEach((c, i) => {
   card.append(cvs, btn); carRow.appendChild(card); cards.push({ ctx: cvs.getContext('2d'), el: card, on: !c.secret });
 });
 function applyPerks() { // shows the secret car's card only to people who have it
-  const ok = hasSuper();
+  const ok = hasSuper() && pendingMode !== 'heist'; // the admin car is never offered in heist
   ALL.forEach((c, i) => { if (c.secret && cards[i]) { cards[i].on = ok; cards[i].el.style.display = ok ? '' : 'none'; } });
 }
 const pr = new THREE.WebGLRenderer({ antialias: true, alpha: true }); pr.setSize(PW, PH); pr.setClearColor(0x000000, 0);
@@ -1568,7 +1635,7 @@ function update(dt) {
   inp.gas = !!(live && (keys.KeyW || keys.ArrowUp)); inp.brake = !!(live && (keys.KeyS || keys.ArrowDown)); inp.hb = !!(live && keys.Space);
   inp.steer = live ? ((keys.KeyA || keys.ArrowLeft) ? 1 : 0) - ((keys.KeyD || keys.ArrowRight) ? 1 : 0) : 0;
   inp.endBrake = state === 'end'; // after the finish line (or a win) the car slows down on its own
-  inp.adm = (playing && live && window.ORO && ORO.accel) ? ORO.accel() : 0; // the admin's custom acceleration (0 = off)
+  inp.adm = (playing && live && (MODE === 'free' || MODE === 'motorway') && window.ORO && ORO.accel) ? ORO.accel() : 0; // the admin's custom acceleration (0 = off)
   const admNow = inp.adm > 0 ? 1 : 0; if (admNow !== admLast) { admLast = admNow; el.limit.textContent = limitText(); }
 
   car.pz = car.z;
