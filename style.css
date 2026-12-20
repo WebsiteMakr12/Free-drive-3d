@@ -201,3 +201,7 @@ button.small { padding: 6px 16px; font-size: 14px; }
 .setBox label { display: block; margin-bottom: 14px; font-size: 15px; }
 .setBox input[type=range] { display: block; width: 100%; margin-top: 6px; accent-color: var(--accent); cursor: pointer; }
 .setBox .actions { display: flex; justify-content: center; margin-top: 8px; }
+
+/* ---- heist: choose a side ---- */
+.art-police { background: linear-gradient(90deg, rgba(255, 40, 40, 0.85) 0 50%, rgba(40, 80, 255, 0.85) 50% 100%), linear-gradient(180deg, #1a2230, #0b0f16); background-blend-mode: overlay; }
+.art-getaway { background: radial-gradient(circle at 30% 78%, #ff3b30 0 5%, transparent 6%), radial-gradient(circle at 70% 78%, #ff3b30 0 5%, transparent 6%), linear-gradient(180deg, #23366f 0%, #c4785a 55%, #ffc58b 62%, #26262b 62%, #111 100%); }
