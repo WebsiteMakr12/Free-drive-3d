@@ -13,7 +13,8 @@ let A = null, session = null, sessionP = null;
 let want = null, me = null;   // want = the signed-in account name that wants to join the world
 let inWorld = false, busy = false, fails = 0, syncT = 0, toastT = 0;
 let pingMs = 0; const pings = []; // round-trip time of the last sync requests, shown next to the player count
-let account = null;       // who is signed in on this device: { name, admin, super, infinite, money, miles, top_speed, col } or null
+let account = null;
+let walletCb = null;      // told whenever the balance changes, so menus and the HUD can redraw       // who is signed in on this device: { name, admin, super, infinite, money, miles, top_speed, col } or null
 let perks = { admin: false, super: false }, perksCb = null;
 let adminOn = false;      // true while the admin panel is available (free roam online, or the motorway)
 const remotes = {};       // lower-case name -> other player
@@ -86,8 +87,58 @@ function setPerks(p, announce) {
 const refreshAccount = () => rpc('account_me').then(a => {
   account = a && a.name ? a : null;
   setPerks(account ? { admin: !!account.admin, super: !!account.super } : {}, false);
+  if (walletCb) walletCb();
   return account;
 });
+
+// ---------- driving, money and achievements ----------
+// The game feeds us what you drive; every ~20 s we send it to the server, which works out the pay and checks it against what was possible.
+const REPORT_MS = 20000, MILE = 1609.344;
+const drv = { miles: 0, top: 0, last: 0, mode: 'free', car: 0 };
+const fmtMoney = n => '£' + Math.max(0, Math.floor(n)).toLocaleString('en-GB');
+function walletText() { // what to show as your balance: infinity for the admin, otherwise saved money plus what you have earned since the last report
+  if (!account) return '';
+  if (account.infinite) return '∞';
+  return fmtMoney((account.money || 0) + drv.miles * 70 * (drv.mode === 'free' ? 1 : 0.5));
+}
+function applyProgress(r) {
+  if (!account || !r) return;
+  if ('money' in r) account.money = r.money;
+  if ('infinite' in r) account.infinite = !!r.infinite;
+  if ('miles' in r) account.miles = r.miles;
+  if ('top_speed' in r) account.top_speed = r.top_speed;
+  if (walletCb) walletCb();
+}
+function drive(dt, speedMs, mode, carIdx, earning) { // called every frame by the game while it is running
+  if (!account) return;
+  if (!drv.last) drv.last = performance.now();
+  if (earning) { drv.miles += speedMs * dt / MILE; drv.top = Math.max(drv.top, speedMs * 2.23694); drv.mode = mode; drv.car = carIdx; }
+  if (performance.now() - drv.last > REPORT_MS) flushDrive();
+}
+function flushDrive() {
+  const miles = drv.miles, top = drv.top; drv.last = performance.now();
+  if (!account || (miles < 0.0001 && top <= 0)) return Promise.resolve();
+  drv.miles = 0; drv.top = 0;
+  return rpc('report_drive', { p_miles: miles, p_top_mph: top, p_mode: drv.mode, p_car: drv.car }).then(r => {
+    if (!r || !r.ok) return;
+    applyProgress(r);
+    (r.new || []).forEach(id => { if (A && A.achieved) A.achieved(id); });
+  }).catch(() => { drv.miles += miles; drv.top = Math.max(drv.top, top); }); // network problem: keep it and send it next time
+}
+function beaconDrive() { // when the tab closes: one last report that is allowed to finish after the page has gone
+  if (!account || !session || (drv.miles < 0.0001 && drv.top <= 0)) return;
+  const body = JSON.stringify({ p_miles: drv.miles, p_top_mph: drv.top, p_mode: drv.mode, p_car: drv.car }); drv.miles = 0; drv.top = 0;
+  try { fetch(URL_BASE + '/rest/v1/rpc/report_drive', { method: 'POST', keepalive: true, headers: { apikey: KEY, Authorization: 'Bearer ' + session.access_token, 'Content-Type': 'application/json' }, body }).catch(() => {}); } catch (e) {}
+}
+function fetchProgress() { // for the achievements screen
+  return rpc('my_progress').then(p => {
+    if (!p) throw new Error('not signed in');
+    const unlocked = {}; (p.achievements || []).forEach(a => { if (a.unlocked_at) unlocked[a.id] = a.unlocked_at; });
+    applyProgress(p);
+    return { money: p.money, infinite: !!p.infinite, miles: p.miles, top_speed: p.top_speed, unlocked };
+  });
+}
+const leaderboard = kind => rpc('leaderboard', { p_kind: kind }).then(rows => Array.isArray(rows) ? rows : []);
 
 // ---------- what we send about you ----------
 const fin = (v, m, d) => { v = +v; return isFinite(v) ? Math.max(-m, Math.min(m, Math.round(v * d) / d)) : 0; };
@@ -195,6 +246,7 @@ function enter(car, col) { // called when free roam starts
   }).catch(e => { want = null; toast('Could not join the online players (' + e.message + '). Playing offline.'); });
 }
 function leave() { // leaves the world (you stay signed in to your account)
+  flushDrive();
   const had = want || inWorld;
   stopTimers(); clearRemotes(); hideChip();
   want = null; me = null; inWorld = false; updateAdminUI();
@@ -205,7 +257,7 @@ function leave() { // leaves the world (you stay signed in to your account)
     } catch (e) {}
   }
 }
-addEventListener('pagehide', () => { if (want || inWorld) leave(); });
+addEventListener('pagehide', () => { beaconDrive(); if (want || inWorld) leave(); });
 
 // ---------- the live loop: send yourself, get everyone else ----------
 function syncOnce() {
@@ -322,6 +374,20 @@ function giveCar(name) {
     else { msg.textContent = 'Only the admin can do that.'; msg.className = 'err'; }
   }).catch(e => { msg.textContent = 'Failed: ' + e.message; msg.className = 'err'; });
 }
+function giftMoney() {
+  const msg = $('gmMsg'), name = $('gmName').value.trim(), amt = parseInt($('gmAmount').value, 10);
+  const say = (t, err) => { msg.textContent = t; msg.className = err ? 'err' : ''; };
+  if (!NAME_RE.test(name)) { say('Type a name: 3 to 12 letters or numbers.', true); return; }
+  if (!(amt >= 1 && amt <= 1000000000)) { say('Type an amount from 1 to 1,000,000,000.', true); return; }
+  say('Sending…', false);
+  rpc('gift_money', { p_name: name, p_amount: amt }).then(r => {
+    if (r === 'ok') { say('Done: gave ' + fmtMoney(amt) + ' to ' + name + '.', false); $('gmAmount').value = ''; }
+    else if (r === 'notfound') say('No account has that name.', true);
+    else if (r === 'admin') say('That is the admin: unlimited money already.', true);
+    else if (r === 'amount') say('Type an amount from 1 to 1,000,000,000.', true);
+    else say('Only the admin can do that.', true);
+  }).catch(e => say('Failed: ' + e.message, true));
+}
 function buildAdminUI() {
   if ($('adminBtn')) return;
   const hud = $('hud');
@@ -350,6 +416,19 @@ function buildAdminUI() {
   showOut();
   sec.appendChild(tl); sec.appendChild(range); sec.appendChild(ends); sec.appendChild(out);
   panel.appendChild(sec);
+
+  // gift money (admin only; the server checks the admin again, so this box is only a convenience)
+  const gm = document.createElement('div'); gm.className = 'accSec';
+  const gl = document.createElement('label'); gl.setAttribute('for', 'gmName'); gl.textContent = 'Give money to:';
+  const gn = document.createElement('input'); gn.id = 'gmName'; gn.type = 'text'; gn.maxLength = 12; gn.placeholder = 'Player name';
+  gn.setAttribute('autocapitalize', 'off'); gn.setAttribute('autocorrect', 'off'); gn.setAttribute('spellcheck', 'false');
+  const ga = document.createElement('input'); ga.id = 'gmAmount'; ga.type = 'text'; ga.inputMode = 'numeric'; ga.placeholder = 'Amount in pounds'; ga.maxLength = 10;
+  const gb = document.createElement('button'); gb.type = 'button'; gb.textContent = 'Give money';
+  const gmsg = document.createElement('div'); gmsg.id = 'gmMsg'; gmsg.setAttribute('role', 'status');
+  gm.appendChild(gl); gm.appendChild(gn); gm.appendChild(ga); gm.appendChild(gb); gm.appendChild(gmsg); panel.appendChild(gm);
+  gn.addEventListener('input', () => { gn.value = gn.value.replace(/[^A-Za-z0-9]/g, '').slice(0, 12); });
+  ga.addEventListener('input', () => { ga.value = ga.value.replace(/[^0-9]/g, '').slice(0, 10); });
+  gb.addEventListener('click', () => { giftMoney(); gb.blur(); });
 
   hud.appendChild(btn); hud.appendChild(panel);
   btn.addEventListener('click', () => {
@@ -420,9 +499,11 @@ function initUI() {
 }
 
 window.ORO = {
-  attach: h => { A = h; }, ready: () => !!A, openNameScreen, enter, leave, tick, drawMap,
+  attach: h => { A = h; if (loadSession()) refreshAccount().catch(() => {}); }, ready: () => !!A, openNameScreen, enter, leave, tick, drawMap,
   perks: () => perks, onPerks: f => { perksCb = f; },
-  accel: () => (perks.admin && adminOn && acc.on) ? accelMS2() : 0 // the admin's custom acceleration in m/s² (0 = off)
+  accel: () => (perks.admin && adminOn && acc.on) ? accelMS2() : 0, // the admin's custom acceleration in m/s² (0 = off)
+  signedIn: () => !!account, accountName: () => account ? account.name : '',
+  drive, walletText, onWallet: f => { walletCb = f; }, refresh: () => refreshAccount().catch(() => null), fetchProgress, leaderboard
 };
 initUI();
 })();
