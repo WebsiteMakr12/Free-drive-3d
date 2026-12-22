@@ -33,6 +33,7 @@ try { const o = JSON.parse(localStorage.getItem('fd3d_settings') || 'null'); if 
 const saveSettings = () => { try { localStorage.setItem('fd3d_settings', JSON.stringify(SET)); } catch (e) {} };
 let netMode = 'online'; // chosen on the start screen: 'online' (other players, saved account) or 'offline' (just you)
 let heistRole = 'police'; // heist: 'police' chases the black van, 'getaway' escapes the police
+const ACH = [{"id": "miles_100", "kind": "miles", "t": 100, "name": "Century", "d": "Drive 100 miles"}, {"id": "miles_200", "kind": "miles", "t": 200, "name": "Long Haul", "d": "Drive 200 miles"}, {"id": "miles_300", "kind": "miles", "t": 300, "name": "Road Tripper", "d": "Drive 300 miles"}, {"id": "miles_400", "kind": "miles", "t": 400, "name": "Highway Hero", "d": "Drive 400 miles"}, {"id": "miles_500", "kind": "miles", "t": 500, "name": "Five Hundred Miler", "d": "Drive 500 miles"}, {"id": "miles_750", "kind": "miles", "t": 750, "name": "Mile Muncher", "d": "Drive 750 miles"}, {"id": "miles_1000", "kind": "miles", "t": 1000, "name": "Thousand Miler", "d": "Drive 1,000 miles"}, {"id": "miles_1500", "kind": "miles", "t": 1500, "name": "Cross Country", "d": "Drive 1,500 miles"}, {"id": "miles_2000", "kind": "miles", "t": 2000, "name": "Endless Road", "d": "Drive 2,000 miles"}, {"id": "miles_3000", "kind": "miles", "t": 3000, "name": "Marathon Driver", "d": "Drive 3,000 miles"}, {"id": "miles_5000", "kind": "miles", "t": 5000, "name": "Legend of the Road", "d": "Drive 5,000 miles"}, {"id": "speed_500", "kind": "speed", "t": 500, "name": "Five Hundred Club", "d": "Reach 500 mph"}, {"id": "speed_700", "kind": "speed", "t": 700, "name": "Seven Hundred Club", "d": "Reach 700 mph"}, {"id": "speed_900", "kind": "speed", "t": 900, "name": "Nine Hundred Club", "d": "Reach 900 mph"}, {"id": "speed_1300", "kind": "speed", "t": 1300, "name": "Supersonic", "d": "Reach 1,300 mph"}, {"id": "money_100000", "kind": "money", "t": 100000, "name": "Six Figures", "d": "Have £100,000"}, {"id": "money_500000", "kind": "money", "t": 500000, "name": "Half a Million", "d": "Have £500,000"}, {"id": "money_1000000", "kind": "money", "t": 1000000, "name": "Millionaire", "d": "Have £1,000,000"}, {"id": "money_5000000", "kind": "money", "t": 5000000, "name": "Multi-Millionaire", "d": "Have £5,000,000"}, {"id": "money_10000000", "kind": "money", "t": 10000000, "name": "Tycoon", "d": "Have £10,000,000"}];
 const inp = { gas: false, brake: false, hb: false, steer: 0, endBrake: false, adm: 0 }; // this frame's driving input
 
 // ---------- world shape (depends on the mode) ----------
@@ -1201,7 +1202,7 @@ function sfxBeep(f0, f1, dur, vol) { // menu clicks and selections
 }
 
 // ---------- HUD helpers ----------
-const el = { timer: $('timer'), sub: $('sub'), track: $('raceTrack'), tag: $('vanTag'), big: $('bigText'), biome: $('biome'), hint: $('hint'), speed: $('speed'), fill: $('fill'), limit: $('limit'), vig: $('vignette'), flash: $('flash'), bar: $('raceBar'), back: $('backBtn'), gear: $('gear'), clock: $('clock') };
+const el = { timer: $('timer'), sub: $('sub'), track: $('raceTrack'), tag: $('vanTag'), big: $('bigText'), biome: $('biome'), hint: $('hint'), speed: $('speed'), fill: $('fill'), limit: $('limit'), vig: $('vignette'), flash: $('flash'), bar: $('raceBar'), back: $('backBtn'), gear: $('gear'), clock: $('clock'), wallet: $('wallet') };
 const HINTS = {
   free: 'C camera · R reset · M map · Space + A/D drift · Esc menu',
   race: 'W go · S brake · C camera · R restart · Esc menu',
@@ -1213,7 +1214,7 @@ const dots = [0, 1, 2, 3].map(i => { const d = document.createElement('i'); if (
 function big(text, short) { el.big.textContent = text; el.big.classList.remove('pop'); void el.big.offsetWidth; el.big.classList.add('pop'); bigT = short ? 0.9 : -1; }
 function flash(a) { el.flash.style.transition = 'none'; el.flash.style.opacity = a; void el.flash.offsetWidth; el.flash.style.transition = 'opacity .7s'; el.flash.style.opacity = 0; }
 const SCREENS = ['start', 'modes', 'role', 'name', 'pick', 'result'];
-const show = id => SCREENS.forEach(s => $(s).classList.toggle('hidden', s !== id));
+const show = id => { SCREENS.forEach(s => $(s).classList.toggle('hidden', s !== id)); const b = $('boardBtn'); if (b) b.classList.toggle('hidden', id !== 'modes'); };
 function showResult(title, text, rows, label) {
   $('resTitle').textContent = title; $('resText').textContent = text;
   const ul = $('resList'); ul.innerHTML = '';
@@ -1234,6 +1235,7 @@ function stepState(dt) {
 }
 const v3 = new THREE.Vector3();
 function updateHud(speedNow) {
+  const wtxt = walletString(); if (el.wallet.textContent !== wtxt) el.wallet.textContent = wtxt;
   const gtxt = 'Gear ' + gearNow; if (el.gear.textContent !== gtxt) el.gear.textContent = gtxt;
   const ctxt = dayMode && phase === 'play' ? fmtClock(curMin) : ''; if (el.clock.textContent !== ctxt) el.clock.textContent = ctxt;
   const mph = Math.round(speedNow * MPH); el.speed.textContent = mph; el.fill.style.width = Math.min(100, mph / MAXMPH * 100) + '%';
@@ -1351,7 +1353,7 @@ function setTraffic(on) { // motorway: cars on the road, or just you
 function toModes() { // the Back button, and the Esc key
   phase = 'modes'; state = 'run'; endFn = null; bigT = -1;
   for (const k in keys) keys[k] = false;
-  show('modes'); $('hud').classList.add('hidden'); $('trafficBtn').style.display = 'none';
+  show('modes'); $('hud').classList.add('hidden'); $('trafficBtn').style.display = 'none'; saveOff(); if (window.ORO && ORO.refresh) ORO.refresh(); refreshWalletUI();
   el.big.textContent = ''; el.tag.style.display = 'none'; el.timer.classList.remove('urgent');
   if (window.ORO) ORO.leave(); // frees your name and removes the other players' cars
 }
@@ -1411,7 +1413,8 @@ function launch() {
 // ---------- input ----------
 addEventListener('keydown', e => {
   audioStart();
-  if (!$('settings').classList.contains('hidden')) { if (e.key === 'Escape') closeSettings(); return; }
+  const ov = ['settings', 'ach', 'board'].find(id => !$(id).classList.contains('hidden'));
+  if (ov) { if (e.key === 'Escape') { if (ov === 'settings') closeSettings(); else $(ov).classList.add('hidden'); } return; }
   if (phase === 'title') { if (e.target && e.target.tagName === 'BUTTON') return; startGame(e.key === '2' ? 'offline' : 'online'); e.preventDefault(); return; } // any key = online, 2 = offline
   if (phase === 'name') { // typing a name or the admin password: the game ignores every other key
     if (e.key === 'Escape') { const pw = $('pw'); if (pw && !pw.classList.contains('hidden')) $('pwCancel').click(); else toModes(); }
@@ -1442,7 +1445,7 @@ $('changeMode').addEventListener('click', toModes);
 $('trafficBtn').addEventListener('click', () => { setTraffic(!trafficOn); $('trafficBtn').blur(); });
 $('trafficPick').addEventListener('click', () => { setTraffic(!trafficOn); $('trafficPick').blur(); });
 // ---------- start screen (online or offline), sound settings and sounds for buttons ----------
-function updateNetUI() { $('netBadge').textContent = netMode === 'online' ? 'Playing online' : 'Playing offline'; }
+function updateNetUI() { $('netBadge').textContent = netMode === 'online' ? 'Playing online' : 'Playing offline'; refreshWalletUI(); }
 function startGame(m) { // from the start screen
   netMode = m; updateNetUI(); phase = 'modes'; show('modes');
   if (m === 'offline' && window.ORO) ORO.leave();
@@ -1459,6 +1462,15 @@ $('settingsBtn1').addEventListener('click', openSettings);
 $('settingsBtn2').addEventListener('click', openSettings);
 [['setMaster', 'master'], ['setEngine', 'engine'], ['setFx', 'fx']].forEach(([id, k]) => $(id).addEventListener('input', e => { SET[k] = clamp(e.target.value / 100, 0, 1); applyVolumes(); }));
 $('setClose').addEventListener('click', closeSettings);
+$('achBtn').addEventListener('click', openAch);
+$('achClose').addEventListener('click', () => $('ach').classList.add('hidden'));
+$('boardBtn').addEventListener('click', openBoard);
+$('boardClose').addEventListener('click', () => $('board').classList.add('hidden'));
+$('tabMoney').addEventListener('click', () => showBoard('money'));
+$('tabMiles').addEventListener('click', () => showBoard('miles'));
+$('tabSpeed').addEventListener('click', () => showBoard('speed'));
+addEventListener('pagehide', () => saveOff());
+setInterval(() => { if (phase === 'modes') refreshWalletUI(); }, 1000);
 $('rolePolice').addEventListener('click', () => { heistRole = 'police'; toPick(); });
 $('roleGetaway').addEventListener('click', () => { heistRole = 'getaway'; toPick(); });
 $('roleBack').addEventListener('click', toModes);
@@ -1624,6 +1636,86 @@ function physStep(h, playing) {
   }
   car.wet = wetNow;
 }
+
+// ---------- money, achievements and leaderboards ----------
+// Online, the server does the sums and keeps your money safe. Offline, your progress is kept on this device only, as a separate offline wallet.
+const fmtMoney = n => '£' + Math.max(0, Math.floor(n)).toLocaleString('en-GB');
+const OFF = { money: 0, carry: 0, miles: 0, top: 0, ach: {} };
+try { const o = JSON.parse(localStorage.getItem('fd3d_offline') || 'null'); if (o) { OFF.money = +o.money || 0; OFF.carry = +o.carry || 0; OFF.miles = +o.miles || 0; OFF.top = +o.top || 0; OFF.ach = o.ach || {}; } } catch (e) {}
+const saveOff = () => { try { localStorage.setItem('fd3d_offline', JSON.stringify(OFF)); } catch (e) {} };
+let idleT = 0, ofT = 0, ofSave = 0, noticeQ = [], noticeBusy = false;
+function notify(text) { // gold pop-up for achievements (one at a time)
+  noticeQ.push(text); if (noticeBusy) return; noticeBusy = true;
+  const next = () => {
+    const t = noticeQ.shift(), n = $('notice'); if (!t) { noticeBusy = false; n.classList.add('hidden'); return; }
+    n.textContent = t; n.classList.remove('hidden'); n.classList.remove('show'); void n.offsetWidth; n.classList.add('show'); sfxBeep(660, 1100, 0.25, 0.2);
+    setTimeout(next, 3600);
+  };
+  next();
+}
+function achieved(id) { const a = ACH.find(x => x.id === id); if (a) notify('Achievement unlocked: ' + a.name + ' (' + a.d + ')'); }
+function walletString() { // the balance on the speedometer panel (only in the two modes where you earn)
+  if (MODE !== 'free' && MODE !== 'motorway') return '';
+  if (netMode === 'online' && window.ORO && ORO.signedIn()) return ORO.walletText();
+  return fmtMoney(OFF.money) + ' (offline)';
+}
+function refreshWalletUI() { // the balance next to the mode buttons
+  const b = $('walletBadge'); if (!b) return;
+  b.textContent = (netMode === 'online' && window.ORO && ORO.signedIn()) ? ORO.accountName() + ': ' + ORO.walletText() : 'Offline wallet: ' + fmtMoney(OFF.money);
+}
+// 700 pounds per 10 miles in Free Roam, half that on the Motorway, nothing in Race or Heist. No earning after a minute without touching the controls.
+function earnTick(dt, speedMs) {
+  if (inp.gas || inp.brake || inp.hb || inp.steer) idleT = 0; else idleT += dt;
+  const earnMode = MODE === 'free' || MODE === 'motorway';
+  const active = phase === 'play' && state === 'run' && earnMode && car3d.visible && idleT < 60 && speedMs > 1;
+  if (netMode === 'online' && window.ORO && ORO.signedIn()) { ORO.drive(dt, speedMs, MODE, carIdx, active); return; } // the server pays
+  if (!active) return;
+  const miles = speedMs * dt / MI, earned = miles * 70 * (MODE === 'free' ? 1 : 0.5) + OFF.carry, pay = Math.floor(earned);
+  OFF.miles += miles; OFF.top = Math.max(OFF.top, speedMs * MPH); OFF.money += pay; OFF.carry = earned - pay;
+  ofT += dt; if (ofT > 1) { ofT = 0; ACH.forEach(a => { if (OFF.ach[a.id]) return; const v = a.kind === 'miles' ? OFF.miles : a.kind === 'speed' ? OFF.top : OFF.money; if (v >= a.t) { OFF.ach[a.id] = Date.now(); achieved(a.id); } }); }
+  ofSave += dt; if (ofSave > 5) { ofSave = 0; saveOff(); }
+}
+const num = n => Math.round(n).toLocaleString('en-GB');
+function openAch() { // achievements: name, what to do, progress and when it was unlocked
+  $('ach').classList.remove('hidden');
+  const list = $('achList'), online = netMode === 'online' && window.ORO && ORO.signedIn();
+  $('achHead').textContent = online ? 'Online account: ' + ORO.accountName() : 'Offline progress (kept on this device only)';
+  list.textContent = 'Loading…';
+  const load = online ? ORO.fetchProgress() : Promise.resolve({ money: OFF.money, infinite: false, miles: OFF.miles, top_speed: OFF.top, unlocked: Object.fromEntries(Object.entries(OFF.ach).map(([k, v]) => [k, new Date(v).toISOString()])) });
+  load.then(p => {
+    list.textContent = '';
+    ACH.forEach(a => {
+      const v = a.kind === 'miles' ? p.miles : a.kind === 'speed' ? p.top_speed : (p.infinite ? a.t : p.money), done = p.unlocked[a.id], frac = clamp(v / a.t, 0, 1);
+      const row = document.createElement('div'); row.className = 'achRow' + (done ? ' done' : '');
+      const when = done ? 'Unlocked ' + new Date(done).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : 'Locked';
+      const prog = a.kind === 'money' ? (p.infinite ? '∞' : fmtMoney(v)) + ' / ' + fmtMoney(a.t) : a.kind === 'miles' ? num(Math.min(v, a.t)) + ' / ' + num(a.t) + ' mi' : num(Math.min(v, a.t)) + ' / ' + num(a.t) + ' mph';
+      row.innerHTML = '<div class="achTop"><b></b><span></span></div><div class="achDesc"></div><div class="achBar"><i></i></div><div class="achProg"></div>';
+      row.querySelector('b').textContent = a.name; row.querySelector('.achTop span').textContent = when; row.querySelector('.achDesc').textContent = a.d;
+      row.querySelector('i').style.width = Math.round(frac * 100) + '%'; row.querySelector('.achProg').textContent = done ? 'Done' : prog;
+      list.appendChild(row);
+    });
+  }).catch(() => { list.textContent = 'Could not load. Check your connection.'; });
+}
+let boardKind = 'money'; const boardCache = {};
+function showBoard(kind) { // top 20 players for the richest, furthest driven and fastest
+  boardKind = kind; ['Money', 'Miles', 'Speed'].forEach(k => $('tab' + k).classList.toggle('on', k.toLowerCase() === kind));
+  const ol = $('boardList'); ol.textContent = 'Loading…';
+  const draw = rows => {
+    ol.textContent = ''; if (!rows.length) { ol.textContent = 'Nobody is on this board yet.'; return; }
+    const me = window.ORO && ORO.signedIn() ? ORO.accountName().toLowerCase() : '';
+    rows.forEach((r, i) => {
+      const li = document.createElement('li'); if (me && r.name.toLowerCase() === me) li.className = 'you';
+      const val = r.infinite ? '∞' : kind === 'money' ? fmtMoney(r.value) : kind === 'miles' ? (Math.round(r.value * 10) / 10).toLocaleString('en-GB') + ' mi' : num(r.value) + ' mph';
+      li.innerHTML = '<span class="pos"></span><span class="nm"></span><span class="vl"></span>';
+      li.querySelector('.pos').textContent = i + 1; li.querySelector('.nm').textContent = r.name; li.querySelector('.vl').textContent = val; ol.appendChild(li);
+    });
+  };
+  const c = boardCache[kind]; if (c && Date.now() - c.t < 30000) { draw(c.rows); return; } // no more than one request every 30 seconds per board
+  if (!window.ORO || !ORO.leaderboard) { ol.textContent = 'Leaderboards need the online connection.'; return; }
+  ORO.leaderboard(kind).then(rows => { boardCache[kind] = { t: Date.now(), rows }; if (boardKind === kind) draw(rows); }).catch(() => { if (boardKind === kind) ol.textContent = 'Could not load the leaderboard. Check your connection.'; });
+}
+function openBoard() { $('board').classList.remove('hidden'); showBoard(boardKind); }
+
 function update(dt) {
   time += dt;
   const free = MODE === 'free', playing = phase === 'play';
@@ -1711,6 +1803,7 @@ function update(dt) {
   // camera (follows closer at high speed than before, so the car stays big on screen)
   const speedNow = Math.hypot(car.vx, car.vz), spd = clamp(speedNow / MAX, 0, 1);
   if (MODE === 'motorway') mwTop = Math.max(mwTop, speedNow);
+  earnTick(dt, speedNow);
   camYaw += Math.atan2(Math.sin(car.yaw - camYaw), Math.cos(car.yaw - camYaw)) * Math.min(1, 4 * dt);
   // camera views blend smoothly: behind the car (far or near) and the cockpit slide into each other instead of jumping
   cockpitG += ((camMode === 2 ? 1 : 0) - cockpitG) * Math.min(1, 6 * dt);
@@ -1768,7 +1861,8 @@ renderer.setAnimationLoop(() => {
 
 // ---------- connect the online code (online.js) to the game ----------
 if (window.ORO) {
-  ORO.attach({ getCar: () => car, CARS: ALL, PALETTE, scene, camera, dispose: disposeGroup, toPick, toModes, mode: () => MODE });
+  ORO.attach({ getCar: () => car, CARS: ALL, PALETTE, scene, camera, dispose: disposeGroup, toPick, toModes, mode: () => MODE, notify, achieved });
+  if (ORO.onWallet) ORO.onWallet(refreshWalletUI); // the balance next to the mode buttons follows the real one
   if (ORO.onPerks) ORO.onPerks(applyPerks); // when you get the secret car, its card appears
 }
 
